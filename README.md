@@ -172,6 +172,24 @@ npm run self-test  # Built-in 11-check offline self-test
 - **Pack 06 `v6.0` — 22 Production MCP OAuth 2.1 Server Templates (66 Tools):** [Get Pack 06 `v6.0` on Gumroad — `$19` with code `MCP19`](https://yibai4.gumroad.com/l/wzhtph) (slim, bounded tool schemas, RFC 9728 + OAuth 2.1 + PKCE `S256`, `readOnlyHint`/`dry_run` guards).
 - **Done-For-You 48-Hour MCP Audit, Slimming & OAuth 2.1 Sprint (`$149`):** [Book the 48h Sprint on Gumroad](https://yibai4.gumroad.com/l/tzjabr) — we benchmark your endpoint, cut schema token bloat, eliminate cold-start latency spikes, and ship RFC 9728 + OAuth 2.1 hardening in 48 hours.
 
+---
+
+## Live Playground & 40-Server 2026 Benchmark
+
+Test real Streamable HTTP MCP workflows and inspect live compliance findings across **40 remote MCP servers** (`28` OAuth, `12` public):
+
+- **Empirical Headline Stats (2026-12-22):** **`182/286` applicable checks PASS (`63.6%`)** · **`3/40` (`7.5%`) perfect `7/7`** (`ActionBridge MCP`, `WorkOS`, `Firecrawl`) · **`34/40` (`85.0%`)** missing `Access-Control-Expose-Headers: Mcp-Session-Id` · **`23/40` (`57.5%`)** failing `OPTIONS` CORS preflight · **`22/40` (`55.0%`)** failing `/mcp/` trailing-slash safety · **`5/28` (`17.9%`)** invalid/missing RFC 9728 Protected Resource Metadata · **`7/14` (`50.0%`)** failing invalid JSON-RPC `-32600` · **`13,206 / 55,767` est. tokens saveable (`23.7%`)** in the 10-public-server token-budget subset (mean guard score `66.2/100`, median `72.0/100`).
+
+| Resource | Link |
+| :--- | :--- |
+| **Live 12-Tool MCP Playground** (zero API key) | [actionbridge-mcp-hf3mflzhvq-de.a.run.app/playground](https://actionbridge-mcp-hf3mflzhvq-de.a.run.app/playground) |
+| **40-Server 2026 Compliance Benchmark Report** | [yibai2175-ai.github.io/reports/mcp-2026-compliance-benchmark/](https://yibai2175-ai.github.io/reports/mcp-2026-compliance-benchmark/) |
+| **Free CORS / HTTP 308 / RFC 9728 Middleware Generator** | [yibai2175-ai.github.io/tools/mcp-cors-308-middleware-generator/](https://yibai2175-ai.github.io/tools/mcp-cors-308-middleware-generator/) |
+| **Pack 06 — Production MCP & OAuth 2.1 Server Kit** | [yibai4.gumroad.com/l/wzhtph](https://yibai4.gumroad.com/l/wzhtph) |
+| **48h Done-For-You MCP Migration Sprint** | [yibai4.gumroad.com/l/tzjabr](https://yibai4.gumroad.com/l/tzjabr) |
+
+---
+
 ## License
 
 MIT — Copyright (c) 2026 Yibai Studio / ActionBridge Labs.
