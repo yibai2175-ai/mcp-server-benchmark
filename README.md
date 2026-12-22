@@ -5,7 +5,7 @@
 
 Zero-dependency **Node 22** CLI, ESM library, and composite **GitHub Action** to benchmark Streamable HTTP Model Context Protocol (`/mcp`) servers across cold-start vs warm `initialize` latency (`p50`/`p95`/`p99` ms), `tools/list` payload byte size & schema token estimate, `tools/call` throughput (`req/s`), RFC 9728 `401 WWW-Authenticate` overhead, CORS preflight headers, and an actionable **0–100 SLA score**.
 
-- **Interactive Estimator:** [MCP Latency & SLA Estimator](https://yibai2175-ai.github.io/tools/mcp-latency-and-sla-estimator/)
+- **Interactive Estimator:** [MCP Latency & SLA Estimator](https://yibai2175-ai.github.io/tools/mcp-latency-and-sla-estimator/) ([JP](https://yibai2175-ai.github.io/jp/tools/mcp-latency-and-sla-estimator/))
 - **Live Reference Server:** ActionBridge MCP `v2.2.0` (12 tools, 24-model `/lab v6.5`) — `https://actionbridge-mcp-hf3mflzhvq-de.a.run.app/mcp`
 - **License:** MIT (`Yibai Studio / ActionBridge Labs`)
 
@@ -51,12 +51,52 @@ node bin/mcp-server-benchmark.mjs https://your-server.example/mcp \
   --require-cors \
   --require-rfc9728
 
-# Emit JSON or GitHub-flavored Markdown report
-node bin/mcp-server-benchmark.mjs --mock healthy --format md --output benchmark-report.md
+# Emit JSON or GitHub PR-comment Markdown report (with shields.io badge)
+node bin/mcp-server-benchmark.mjs --mock healthy --markdown --output benchmark-report.md
 
 # Built-in offline self-test suite
 node bin/mcp-server-benchmark.mjs --self-test
 ```
+
+### Sample `--markdown` Output (Executed Verbatim)
+
+````markdown
+$ node bin/mcp-server-benchmark.mjs --mock healthy --markdown
+## MCP Server Benchmark — PASS (100/100, Grade A)
+
+![MCP SLA: PASS](https://img.shields.io/badge/MCP_SLA-PASS-brightgreen) ![Score: 100/100](https://img.shields.io/badge/Score-100%2F100_Grade_A-brightgreen)
+
+- **Target:** `http://127.0.0.1:39253/mcp`
+- **Transport:** `json` | **Protocol:** `2025-06-18` | **Cold/Warm Ratio:** `2.66x`
+
+### Metrics Summary
+
+| Phase | p50 | p95 | p99 | RPS | Error Rate |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| Cold `initialize` | 2.95ms | 17.6ms | 17.6ms | - | 0.0% (0/3) |
+| Warm `initialize` | 1.11ms | 2.54ms | 2.54ms | - | 0.0% (0/10) |
+| `tools/call` (`health_check`) | 3.23ms | 5.2ms | 7.1ms | 1055.72 req/s | 0.0% (0/20) |
+
+| Check | Status | Detail |
+| :--- | :---: | :--- |
+| `tools/list` Payload | 3 tools | 920 B raw, ~259 tokens |
+| RFC 9728 `401` Challenge | `rfc9728-compliant` | 2.51ms total overhead |
+| CORS Preflight | PASS | HTTP 204, 0.71ms |
+
+### SLA Score Breakdown
+
+| Category | Points | Detail |
+| :--- | :--- | :--- |
+| Warm initialize latency (p95) | 25 / 25 | 2.54ms p95 |
+| Cold-start initialize latency (p95) | 15 / 15 | 17.6ms p95 (2.66x warm) |
+| tools/list bytes & schema tokens | 20 / 20 | 3 tools, 920 B, ~259 tokens |
+| tools/call throughput & reliability | 20 / 20 | 1055.72 req/s (health_check), 0.0% errors |
+| RFC 9728 401 challenge overhead | 10 / 10 | rfc9728-compliant (2.51ms) |
+| CORS preflight & MCP headers | 10 / 10 | PASS (0.71ms) |
+
+---
+_Model latency budgets interactively with the [MCP Latency & SLA Estimator](https://yibai2175-ai.github.io/tools/mcp-latency-and-sla-estimator/) ([JP](https://yibai2175-ai.github.io/jp/tools/mcp-latency-and-sla-estimator/))._
+````
 
 ### Exit Codes
 
@@ -148,6 +188,7 @@ try {
 
 - `--mock [profile]` — Local ephemeral server (`healthy|sse|slow|bloated|insecure-cors|open`)
 - `--format <text|json|md>` — Output format (default: `text`)
+- `--markdown`, `--md` — Output GitHub PR-comment Markdown report with shields.io badge (alias for `--format md`)
 - `--output <path>` / `--quiet` — Save report to file and optionally suppress stdout
 - `--cold-runs <n>` / `--warm-runs <n>` / `--call-runs <n>` / `--concurrency <n>` / `--timeout-ms <n>`
 - `--tool <name>` / `--tool-args <json>` / `--skip-tool-call` / `--no-auto-readonly`
@@ -161,13 +202,13 @@ try {
 
 ```bash
 npm run check      # Syntax check library, CLI, and test suite
-npm test           # 26 offline tests (unit, mock MCP servers, redirects, formatters, CLI)
+npm test           # 29 offline tests (unit, mock MCP servers, redirects, formatters, CLI)
 npm run self-test  # Built-in 11-check offline self-test
 ```
 
 ## Production MCP Tools & Templates
 
-- **Free Interactive Estimator:** [MCP Latency & SLA Estimator](https://yibai2175-ai.github.io/tools/mcp-latency-and-sla-estimator/) — model cold-start penalties, `tools/list` context costs, and target `req/s` budgets before deploying.
+- **Free Interactive Estimator:** [MCP Latency & SLA Estimator](https://yibai2175-ai.github.io/tools/mcp-latency-and-sla-estimator/) ([JP](https://yibai2175-ai.github.io/jp/tools/mcp-latency-and-sla-estimator/)) — model cold-start penalties, `tools/list` context costs, and target `req/s` budgets before deploying.
 - **Live Remote Reference Server:** **ActionBridge MCP `v2.2.0`** (12 live read-only `/mcp` tools, 24-model `/lab v6.5`) at `https://actionbridge-mcp-hf3mflzhvq-de.a.run.app/mcp` — Streamable HTTP with RFC 9728 discovery and OAuth 2.1.
 - **Pack 06 `v6.0` — 22 Production MCP OAuth 2.1 Server Templates (66 Tools):** [Get Pack 06 `v6.0` on Gumroad — `$19` with code `MCP19`](https://yibai4.gumroad.com/l/wzhtph) (slim, bounded tool schemas, RFC 9728 + OAuth 2.1 + PKCE `S256`, `readOnlyHint`/`dry_run` guards).
 - **Done-For-You 48-Hour MCP Audit, Slimming & OAuth 2.1 Sprint (`$149`):** [Book the 48h Sprint on Gumroad](https://yibai4.gumroad.com/l/tzjabr) — we benchmark your endpoint, cut schema token bloat, eliminate cold-start latency spikes, and ship RFC 9728 + OAuth 2.1 hardening in 48 hours.

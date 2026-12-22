@@ -26,6 +26,7 @@ Usage:
 Options:
   --mock [profile]          Run against local ephemeral mock server (${MOCK_PROFILES.join('|')})
   --format <fmt>            Output format: text, json, md (default: text)
+  --markdown, --md          Output GitHub PR-comment Markdown report (alias for --format md)
   --output <path>           Write formatted report to a file (also prints unless --quiet)
   --quiet                   Suppress stdout when --output is used
   --cold-runs <n>           Cold-start initialize samples (default: ${DEFAULTS.coldRuns})
@@ -108,6 +109,10 @@ function parseArgs(argv) {
     }
     if (token === '--quiet') {
       opts.quiet = true;
+      continue;
+    }
+    if (token === '--markdown' || token === '--md') {
+      opts.format = 'md';
       continue;
     }
     if (token === '--skip-tool-call') {

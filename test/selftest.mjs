@@ -393,10 +393,59 @@ test('formatters emit valid text, JSON, and Markdown reports with funnel link', 
 
     const md = formatReportMarkdown(report);
     assert.match(md, /## MCP Server Benchmark/);
-    assert.match(md, /mcp-latency-and-sla-estimator/);
+    assert.match(md, /img\.shields\.io\/badge\/MCP_SLA-PASS-brightgreen/);
+    assert.match(md, /\| Phase \| p50 \| p95 \| p99 \| RPS \| Error Rate \|/);
+    assert.match(md, /0\.0% \(0\//);
+    assert.match(md, /https:\/\/yibai2175-ai\.github\.io\/tools\/mcp-latency-and-sla-estimator\//);
+    assert.match(md, /https:\/\/yibai2175-ai\.github\.io\/jp\/tools\/mcp-latency-and-sla-estimator\//);
   } finally {
     await mock.close();
   }
+});
+
+test('formatReportMarkdown renders shields.io WARN/FAIL badges and error rates', () => {
+  const base = {
+    version: VERSION,
+    target: 'https://example.com/mcp',
+    protocolVersion: '2025-06-18',
+    score: 62,
+    grade: 'D',
+    initialize: {
+      transport: 'json',
+      coldWarmRatio: 3.1,
+      cold: { count: 2, succeeded: 2, failed: 0, latency: { p50Ms: 120, p95Ms: 180, p99Ms: 180 } },
+      warm: { count: 4, succeeded: 3, failed: 1, latency: { p50Ms: 40, p95Ms: 90, p99Ms: 90 } },
+    },
+    toolsList: { evaluated: true, toolCount: 3, rawBytes: 900, schemaTokens: 250 },
+    toolsCall: {
+      evaluated: true,
+      toolName: 'health_check',
+      totalRequests: 10,
+      succeeded: 8,
+      failed: 2,
+      throughputRps: 42.5,
+      latency: { p50Ms: 10, p95Ms: 25, p99Ms: 30 },
+    },
+    rfc9728: { mode: 'rfc9728-compliant', totalAuthChallengeOverheadMs: 15 },
+    cors: { passed: true, corsStatus: 204, preflightLatencyMs: 2 },
+    breakdown: [],
+    findings: [{ severity: 'high', category: 'tools_call', message: '20% error rate' }],
+    gateFailures: [],
+  };
+
+  const warnMd = formatReportMarkdown({ ...base, verdict: 'WARN' });
+  assert.match(warnMd, /img\.shields\.io\/badge\/MCP_SLA-WARN-yellow/);
+  assert.match(warnMd, /25\.0% \(1\/4\)/);
+  assert.match(warnMd, /20\.0% \(2\/10\)/);
+  assert.match(warnMd, /42\.5 req\/s/);
+
+  const failMd = formatReportMarkdown({
+    ...base,
+    verdict: 'FAIL',
+    gateFailures: ['SLA score 62 is below --min-score 75.'],
+  });
+  assert.match(failMd, /img\.shields\.io\/badge\/MCP_SLA-FAIL-red/);
+  assert.match(failMd, /### Gate Failures/);
 });
 
 test('handles 307 redirect cleanly against local ephemeral server', async () => {
@@ -439,12 +488,35 @@ test('CLI --version and --help return exit code 0', () => {
   assert.equal(h.status, 0);
   assert.match(h.stdout, /mcp-server-benchmark/);
   assert.match(h.stdout, /--mock/);
+  assert.match(h.stdout, /--markdown/);
 });
 
 test('CLI --self-test returns exit code 0', () => {
   const res = runCli(['--self-test']);
   assert.equal(res.status, 0);
   assert.match(res.stdout, /Self-test: .* passed/);
+});
+
+test('CLI --mock healthy --markdown outputs PR-comment report with PASS badge and summary table', () => {
+  const res = runCli(['--mock', 'healthy', '--cold-runs', '2', '--warm-runs', '4', '--call-runs', '8', '--markdown']);
+  assert.equal(res.status, 0, res.stderr);
+  assert.match(res.stdout, /img\.shields\.io\/badge\/MCP_SLA-PASS-brightgreen/);
+  assert.match(res.stdout, /\| Phase \| p50 \| p95 \| p99 \| RPS \| Error Rate \|/);
+  assert.match(res.stdout, /req\/s/);
+  assert.match(res.stdout, /0\.0% \(0\/8\)/);
+  assert.match(res.stdout, /\/tools\/mcp-latency-and-sla-estimator\//);
+  assert.match(res.stdout, /\/jp\/tools\/mcp-latency-and-sla-estimator\//);
+
+  const alias = runCli(['--mock', 'healthy', '--cold-runs', '1', '--warm-runs', '2', '--call-runs', '4', '--md']);
+  assert.equal(alias.status, 0, alias.stderr);
+  assert.match(alias.stdout, /img\.shields\.io\/badge\/MCP_SLA-PASS-brightgreen/);
+});
+
+test('CLI --mock slow --markdown emits FAIL badge when --max-p95-ms is exceeded', () => {
+  const res = runCli(['--mock', 'slow', '--cold-runs', '1', '--warm-runs', '2', '--call-runs', '4', '--max-p95-ms', '80', '--markdown']);
+  assert.equal(res.status, 1);
+  assert.match(res.stdout, /img\.shields\.io\/badge\/MCP_SLA-FAIL-red/);
+  assert.match(res.stdout, /### Gate Failures/);
 });
 
 test('CLI --mock healthy --format json and --output --quiet work cleanly', () => {

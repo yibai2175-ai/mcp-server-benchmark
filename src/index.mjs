@@ -1564,28 +1564,53 @@ export function formatReportJson(report) {
   return JSON.stringify(report, null, 2);
 }
 
+function formatErrorRate(failed, total) {
+  if (!total || total <= 0) return 'n/a';
+  const pct = ((failed / total) * 100).toFixed(1);
+  return `${pct}% (${failed}/${total})`;
+}
+
 /**
- * Format benchmark report as GitHub-flavored Markdown.
+ * Format benchmark report as a GitHub PR-comment Markdown report with shields.io badge.
  */
 export function formatReportMarkdown(report) {
   const badge = report.verdict === 'PASS' ? 'PASS' : report.verdict === 'WARN' ? 'WARN' : 'FAIL';
+  const badgeColor = badge === 'PASS' ? 'brightgreen' : badge === 'WARN' ? 'yellow' : 'red';
+  const cold = report.initialize.cold;
+  const warm = report.initialize.warm;
+  const call = report.toolsCall;
+
+  const coldRow = cold.succeeded > 0
+    ? `| Cold \`initialize\` | ${cold.latency.p50Ms}ms | ${cold.latency.p95Ms}ms | ${cold.latency.p99Ms}ms | - | ${formatErrorRate(cold.failed, cold.count)} |`
+    : `| Cold \`initialize\` | - | - | - | - | ${formatErrorRate(cold.failed, cold.count)} |`;
+  const warmRow = warm.succeeded > 0
+    ? `| Warm \`initialize\` | ${warm.latency.p50Ms}ms | ${warm.latency.p95Ms}ms | ${warm.latency.p99Ms}ms | - | ${formatErrorRate(warm.failed, warm.count)} |`
+    : `| Warm \`initialize\` | - | - | - | - | ${formatErrorRate(warm.failed, warm.count)} |`;
+  const callRow = call.evaluated
+    ? `| \`tools/call\` (\`${call.toolName}\`) | ${call.latency.p50Ms}ms | ${call.latency.p95Ms}ms | ${call.latency.p99Ms}ms | ${call.throughputRps} req/s | ${formatErrorRate(call.failed, call.totalRequests)} |`
+    : `| \`tools/call\` | - | - | - | - | ${call.reason} |`;
+
   const lines = [
     `## MCP Server Benchmark — ${badge} (${report.score}/100, Grade ${report.grade})`,
     '',
+    `![MCP SLA: ${badge}](https://img.shields.io/badge/MCP_SLA-${badge}-${badgeColor}) ![Score: ${report.score}/100](https://img.shields.io/badge/Score-${report.score}%2F100_Grade_${report.grade}-${badgeColor})`,
+    '',
     `- **Target:** \`${report.target}\``,
-    `- **Transport:** \`${report.initialize.transport}\` | **Protocol:** \`${report.protocolVersion}\``,
-    `- **Cold/Warm Ratio:** \`${report.initialize.coldWarmRatio}x\``,
+    `- **Transport:** \`${report.initialize.transport}\` | **Protocol:** \`${report.protocolVersion}\` | **Cold/Warm Ratio:** \`${report.initialize.coldWarmRatio}x\``,
     '',
     '### Metrics Summary',
     '',
-    '| Metric | Value |',
-    '| :--- | :--- |',
-    `| Cold \`initialize\` (p50 / p95 / p99) | ${report.initialize.cold.latency.p50Ms}ms / ${report.initialize.cold.latency.p95Ms}ms / ${report.initialize.cold.latency.p99Ms}ms |`,
-    `| Warm \`initialize\` (p50 / p95 / p99) | ${report.initialize.warm.latency.p50Ms}ms / ${report.initialize.warm.latency.p95Ms}ms / ${report.initialize.warm.latency.p99Ms}ms |`,
-    `| \`tools/list\` Payload & Tokens | ${report.toolsList.evaluated ? `${report.toolsList.toolCount} tools, ${report.toolsList.rawBytes} B, ~${report.toolsList.schemaTokens} tokens` : report.toolsList.reason} |`,
-    `| \`tools/call\` Throughput | ${report.toolsCall.evaluated ? `${report.toolsCall.throughputRps} req/s (\`${report.toolsCall.toolName}\`, p95 ${report.toolsCall.latency.p95Ms}ms)` : report.toolsCall.reason} |`,
-    `| RFC 9728 \`401\` Challenge | \`${report.rfc9728.mode}\` (${report.rfc9728.totalAuthChallengeOverheadMs}ms total overhead) |`,
-    `| CORS Preflight | ${report.cors.passed ? 'PASS' : 'FAIL'} (status ${report.cors.corsStatus}, ${report.cors.preflightLatencyMs}ms) |`,
+    '| Phase | p50 | p95 | p99 | RPS | Error Rate |',
+    '| :--- | :---: | :---: | :---: | :---: | :---: |',
+    coldRow,
+    warmRow,
+    callRow,
+    '',
+    '| Check | Status | Detail |',
+    '| :--- | :---: | :--- |',
+    `| \`tools/list\` Payload | ${report.toolsList.evaluated ? `${report.toolsList.toolCount} tools` : 'skipped'} | ${report.toolsList.evaluated ? `${report.toolsList.rawBytes} B raw, ~${report.toolsList.schemaTokens} tokens` : report.toolsList.reason} |`,
+    `| RFC 9728 \`401\` Challenge | \`${report.rfc9728.mode}\` | ${report.rfc9728.totalAuthChallengeOverheadMs}ms total overhead |`,
+    `| CORS Preflight | ${report.cors.passed ? 'PASS' : 'FAIL'} | HTTP ${report.cors.corsStatus}, ${report.cors.preflightLatencyMs}ms |`,
     '',
     '### SLA Score Breakdown',
     '',
@@ -1615,7 +1640,7 @@ export function formatReportMarkdown(report) {
   lines.push(
     '',
     '---',
-    '_Model latency budgets interactively with the [MCP Latency & SLA Estimator](https://yibai2175-ai.github.io/tools/mcp-latency-and-sla-estimator/)._'
+    '_Model latency budgets interactively with the [MCP Latency & SLA Estimator](https://yibai2175-ai.github.io/tools/mcp-latency-and-sla-estimator/) ([JP](https://yibai2175-ai.github.io/jp/tools/mcp-latency-and-sla-estimator/))._'
   );
 
   return lines.join('\n');
