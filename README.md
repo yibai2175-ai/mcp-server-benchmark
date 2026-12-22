@@ -1,10 +1,19 @@
 # mcp-server-benchmark
 
+[![CI](https://github.com/yibai2175-ai/mcp-server-benchmark/actions/workflows/ci.yml/badge.svg)](https://github.com/yibai2175-ai/mcp-server-benchmark/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 Zero-dependency **Node 22** CLI, ESM library, and composite **GitHub Action** to benchmark Streamable HTTP Model Context Protocol (`/mcp`) servers across cold-start vs warm `initialize` latency (`p50`/`p95`/`p99` ms), `tools/list` payload byte size & schema token estimate, `tools/call` throughput (`req/s`), RFC 9728 `401 WWW-Authenticate` overhead, CORS preflight headers, and an actionable **0–100 SLA score**.
 
 - **Interactive Estimator:** [MCP Latency & SLA Estimator](https://yibai2175-ai.github.io/tools/mcp-latency-and-sla-estimator/)
 - **Live Reference Server:** ActionBridge MCP `v2.2.0` (12 tools, 24-model `/lab v6.5`) — `https://actionbridge-mcp-hf3mflzhvq-de.a.run.app/mcp`
 - **License:** MIT (`Yibai Studio / ActionBridge Labs`)
+
+## Visual Preview & Case Study
+
+![Benchmarking Streamable HTTP MCP Server Latency, Cold Starts, and Payload Overhead](https://yibai2175-ai.github.io/assets/devto/fig_5333232.png)
+
+> **See how these checks ship in production:** [48h Stripe Custom GPT to OAuth 2.1 MCP Migration Case Study](https://yibai2175-ai.github.io/case-studies/stripe-gpt-to-mcp-48h/)
 
 ## What It Measures
 
