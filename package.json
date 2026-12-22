@@ -1,0 +1,50 @@
+{
+  "name": "mcp-server-benchmark",
+  "version": "1.0.0",
+  "description": "Zero-dependency Node 22 CLI, ESM library & GitHub Action to benchmark Streamable HTTP MCP server latency (p50/p95/p99), schema token payload, throughput, RFC 9728 overhead, CORS & SLA score.",
+  "type": "module",
+  "license": "MIT",
+  "author": "Yibai Studio / ActionBridge Labs <yibai2175@gmail.com>",
+  "homepage": "https://github.com/yibai2175-ai/mcp-server-benchmark#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/yibai2175-ai/mcp-server-benchmark.git"
+  },
+  "bugs": {
+    "url": "https://github.com/yibai2175-ai/mcp-server-benchmark/issues"
+  },
+  "bin": {
+    "mcp-server-benchmark": "./bin/mcp-server-benchmark.mjs"
+  },
+  "exports": {
+    ".": "./src/index.mjs"
+  },
+  "files": [
+    "bin/",
+    "src/",
+    "test/",
+    "action.yml",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "test": "node test/selftest.mjs",
+    "self-test": "node bin/mcp-server-benchmark.mjs --self-test",
+    "check": "node --check src/index.mjs && node --check bin/mcp-server-benchmark.mjs && node --check test/selftest.mjs"
+  },
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "benchmark",
+    "performance",
+    "latency",
+    "streamable-http",
+    "nodejs",
+    "cli",
+    "github-action",
+    "devtools"
+  ]
+}

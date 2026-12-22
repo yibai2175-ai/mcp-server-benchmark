@@ -1,0 +1,475 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import {
+  VERSION,
+  benchmarkMcpServer,
+  computePercentile,
+  computeSlaScore,
+  createMockMcpServer,
+  estimateTokens,
+  evaluateGates,
+  formatReportJson,
+  formatReportMarkdown,
+  formatReportText,
+  parseSseJsonRpc,
+  parseWwwAuthenticate,
+  runSelfTest,
+  selectReadOnlyTool,
+  summarizeLatencies,
+} from '../src/index.mjs';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const CLI_PATH = path.resolve(__dirname, '../bin/mcp-server-benchmark.mjs');
+
+function runCli(args, env = {}) {
+  return spawnSync(process.execPath, [CLI_PATH, ...args], {
+    encoding: 'utf8',
+    env: { ...process.env, ...env },
+    timeout: 20000,
+  });
+}
+
+test('computePercentile handles empty and nearest-rank percentiles', () => {
+  assert.equal(computePercentile([], 50), 0);
+  const vals = [5, 10, 15, 20, 25, 30, 35, 40, 45, 50];
+  assert.equal(computePercentile(vals, 0), 5);
+  assert.equal(computePercentile(vals, 50), 25);
+  assert.equal(computePercentile(vals, 95), 50);
+  assert.equal(computePercentile(vals, 99), 50);
+});
+
+test('summarizeLatencies computes min, mean, p50, p95, p99, max', () => {
+  const empty = summarizeLatencies([]);
+  assert.equal(empty.count, 0);
+  assert.equal(empty.p95Ms, 0);
+
+  const stats = summarizeLatencies([40, 10, 30, 20, 50, -1, Number.NaN]);
+  assert.equal(stats.count, 5);
+  assert.equal(stats.minMs, 10);
+  assert.equal(stats.meanMs, 30);
+  assert.equal(stats.p50Ms, 30);
+  assert.equal(stats.p95Ms, 50);
+  assert.equal(stats.maxMs, 50);
+});
+
+test('estimateTokens scales monotonically with JSON schema size', () => {
+  assert.equal(estimateTokens(''), 0);
+  const small = estimateTokens({ name: 'ping', description: 'Check health' });
+  const large = estimateTokens({
+    name: 'workflow',
+    description: 'Runs a complex enterprise pipeline. '.repeat(20),
+  });
+  assert.ok(small > 0);
+  assert.ok(large > small * 5);
+});
+
+test('parseSseJsonRpc parses plain JSON and SSE event streams', () => {
+  const jsonRes = parseSseJsonRpc('{"jsonrpc":"2.0","id":1,"result":{"ok":true}}', 'application/json');
+  assert.equal(jsonRes.transport, 'json');
+  assert.equal(jsonRes.payload.result.ok, true);
+
+  const sseBody = 'event: message\ndata: {"jsonrpc":"2.0","id":1,"result":{"step":1}}\n\ndata: {"jsonrpc":"2.0","id":1,"result":{"step":2}}\n\n';
+  const sseRes = parseSseJsonRpc(sseBody, 'text/event-stream');
+  assert.equal(sseRes.transport, 'sse');
+  assert.equal(sseRes.events, 2);
+  assert.equal(sseRes.payload.result.step, 2);
+
+  const invalid = parseSseJsonRpc('not-json', 'application/json');
+  assert.equal(invalid.transport, 'invalid');
+  assert.equal(invalid.payload, null);
+});
+
+test('parseWwwAuthenticate extracts RFC 9728 resource_metadata parameter', () => {
+  const empty = parseWwwAuthenticate('');
+  assert.equal(empty.present, false);
+  assert.equal(empty.resourceMetadataUrl, null);
+
+  const rfc = parseWwwAuthenticate(
+    'Bearer realm="mcp", resource_metadata="https://api.example.com/.well-known/oauth-protected-resource", scope="mcp:read"'
+  );
+  assert.equal(rfc.present, true);
+  assert.equal(rfc.scheme, 'Bearer');
+  assert.equal(rfc.params.realm, 'mcp');
+  assert.equal(rfc.resourceMetadataUrl, 'https://api.example.com/.well-known/oauth-protected-resource');
+});
+
+test('selectReadOnlyTool picks only zero-required-arg readOnlyHint tools', () => {
+  assert.equal(selectReadOnlyTool([]), null);
+  assert.equal(
+    selectReadOnlyTool([
+      { name: 'delete_item', annotations: { readOnlyHint: false }, inputSchema: { required: [] } },
+      { name: 'search', annotations: { readOnlyHint: true }, inputSchema: { required: ['q'] } },
+    ]),
+    null
+  );
+  assert.equal(
+    selectReadOnlyTool([
+      { name: 'delete_item', annotations: { readOnlyHint: false }, inputSchema: { required: [] } },
+      { name: 'health_check', annotations: { readOnlyHint: true }, inputSchema: { required: [] } },
+    ]),
+    'health_check'
+  );
+});
+
+test('computeSlaScore awards 100/A for ideal metrics', () => {
+  const sla = computeSlaScore({
+    initialize: {
+      authRequired: false,
+      cold: { count: 3, succeeded: 3, failed: 0, latency: { p50Ms: 80, p95Ms: 120, p99Ms: 120 } },
+      warm: { count: 10, succeeded: 10, failed: 0, latency: { p50Ms: 30, p95Ms: 50, p99Ms: 55 } },
+      coldWarmRatio: 2.67,
+    },
+    toolsList: { evaluated: true, toolCount: 3, rawBytes: 900, schemaTokens: 250 },
+    toolsCall: { evaluated: true, toolName: 'health_check', totalRequests: 20, succeeded: 20, failed: 0, throughputRps: 150 },
+    rfc9728: { evaluated: true, mode: 'rfc9728-compliant', metadataStatus: 200, totalAuthChallengeOverheadMs: 40 },
+    cors: { evaluated: true, passed: true, wildcardWithCredentials: false, exposesSessionId: true, preflightLatencyMs: 5, issues: [] },
+  });
+  assert.equal(sla.score, 100);
+  assert.equal(sla.grade, 'A');
+  assert.equal(sla.findings.length, 0);
+});
+
+test('computeSlaScore normalizes skipped tools/call gracefully', () => {
+  const sla = computeSlaScore({
+    initialize: {
+      authRequired: false,
+      cold: { count: 2, succeeded: 2, failed: 0, latency: { p50Ms: 40, p95Ms: 50 } },
+      warm: { count: 4, succeeded: 4, failed: 0, latency: { p50Ms: 10, p95Ms: 15 } },
+      coldWarmRatio: 4,
+    },
+    toolsList: { evaluated: true, toolCount: 2, rawBytes: 600, schemaTokens: 160 },
+    toolsCall: { evaluated: false, reason: 'Skipped' },
+    rfc9728: { evaluated: true, mode: 'rfc9728-compliant', metadataStatus: 200, totalAuthChallengeOverheadMs: 25 },
+    cors: { evaluated: true, passed: true, wildcardWithCredentials: false, exposesSessionId: true, preflightLatencyMs: 4, issues: [] },
+  });
+  assert.equal(sla.evaluatedWeight, 80);
+  assert.equal(sla.score, 100);
+  assert.equal(sla.grade, 'A');
+});
+
+test('computeSlaScore penalizes slow latency, bloated payload, plain 401, and insecure CORS', () => {
+  const sla = computeSlaScore({
+    initialize: {
+      authRequired: false,
+      cold: { count: 2, succeeded: 2, failed: 0, latency: { p50Ms: 2500, p95Ms: 2900 } },
+      warm: { count: 4, succeeded: 4, failed: 0, latency: { p50Ms: 1100, p95Ms: 1400 } },
+      coldWarmRatio: 2.27,
+    },
+    toolsList: { evaluated: true, toolCount: 20, rawBytes: 40000, schemaTokens: 11000 },
+    toolsCall: { evaluated: true, toolName: 'op', totalRequests: 10, succeeded: 7, failed: 3, throughputRps: 3 },
+    rfc9728: { evaluated: true, mode: 'bearer-no-metadata', metadataStatus: null, totalAuthChallengeOverheadMs: 400 },
+    cors: { evaluated: true, passed: false, wildcardWithCredentials: true, exposesSessionId: false, preflightLatencyMs: 8, issues: ['wildcard'] },
+  });
+  assert.ok(sla.score < 30, `Expected low score, got ${sla.score}`);
+  assert.equal(sla.grade, 'F');
+  assert.ok(sla.findings.some((f) => f.severity === 'high' && f.category === 'cors'));
+  assert.ok(sla.findings.some((f) => f.category === 'rfc9728'));
+});
+
+test('evaluateGates enforces min-score, max-p95-ms, max-tokens, min-rps, cors, rfc9728, strict', () => {
+  const baseReport = {
+    score: 88,
+    findings: [{ severity: 'low', category: 'cors', message: 'minor' }],
+    initialize: { warm: { succeeded: 5, latency: { p95Ms: 200 } } },
+    toolsList: { evaluated: true, schemaTokens: 1500 },
+    toolsCall: { evaluated: true, throughputRps: 12 },
+    cors: { passed: false },
+    rfc9728: { mode: 'open-no-auth' },
+  };
+  assert.equal(evaluateGates(baseReport, { minScore: 80 }).exitCode, 0);
+  assert.equal(evaluateGates(baseReport, { minScore: 95 }).exitCode, 1);
+  assert.equal(evaluateGates(baseReport, { maxP95Ms: 150 }).exitCode, 1);
+  assert.equal(evaluateGates(baseReport, { maxTokensGate: 1000 }).exitCode, 1);
+  assert.equal(evaluateGates(baseReport, { minRps: 20 }).exitCode, 1);
+  assert.equal(evaluateGates(baseReport, { requireCors: true }).exitCode, 1);
+  assert.equal(evaluateGates(baseReport, { requireRfc9728: true }).exitCode, 1);
+  assert.equal(evaluateGates(baseReport, { strict: true }).exitCode, 1);
+});
+
+test('mock healthy server passes full benchmark with RFC 9728 and CORS', async () => {
+  const mock = await createMockMcpServer('healthy');
+  try {
+    const report = await benchmarkMcpServer({
+      url: mock.url,
+      token: mock.token,
+      coldRuns: 3,
+      warmRuns: 6,
+      callRuns: 12,
+      concurrency: 3,
+    });
+    assert.equal(report.exitCode, 0);
+    assert.equal(report.verdict, 'PASS');
+    assert.ok(report.score >= 90, `Expected >=90, got ${report.score}`);
+    assert.equal(report.initialize.transport, 'json');
+    assert.equal(report.initialize.cold.succeeded, 3);
+    assert.equal(report.initialize.warm.succeeded, 6);
+    assert.equal(report.toolsList.toolCount, 3);
+    assert.ok(report.toolsList.rawBytes > 200);
+    assert.ok(report.toolsList.schemaTokens > 50);
+    assert.equal(report.toolsCall.toolName, 'health_check');
+    assert.equal(report.toolsCall.succeeded, 12);
+    assert.ok(report.toolsCall.throughputRps > 0);
+    assert.equal(report.rfc9728.mode, 'rfc9728-compliant');
+    assert.equal(report.rfc9728.metadataStatus, 200);
+    assert.equal(report.cors.passed, true);
+    assert.equal(report.cors.exposesSessionId, true);
+    assert.equal(report.cors.wildcardWithCredentials, false);
+  } finally {
+    await mock.close();
+  }
+});
+
+test('mock sse server parses text/event-stream responses cleanly', async () => {
+  const mock = await createMockMcpServer('sse');
+  try {
+    const report = await benchmarkMcpServer({
+      url: mock.url,
+      token: mock.token,
+      coldRuns: 2,
+      warmRuns: 3,
+      callRuns: 6,
+    });
+    assert.equal(report.exitCode, 0);
+    assert.equal(report.initialize.transport, 'sse');
+    assert.equal(report.toolsList.toolCount, 3);
+    assert.equal(report.toolsCall.succeeded, 6);
+  } finally {
+    await mock.close();
+  }
+});
+
+test('mock slow server triggers latency penalty and max-p95-ms gate failure', async () => {
+  const mock = await createMockMcpServer('slow');
+  try {
+    const report = await benchmarkMcpServer({
+      url: mock.url,
+      token: mock.token,
+      coldRuns: 1,
+      warmRuns: 2,
+      callRuns: 4,
+      concurrency: 2,
+      maxP95Ms: 100,
+    });
+    assert.equal(report.exitCode, 1);
+    assert.equal(report.verdict, 'FAIL');
+    assert.ok(report.initialize.cold.latency.p95Ms >= 400);
+    assert.ok(report.initialize.warm.latency.p95Ms >= 140);
+  } finally {
+    await mock.close();
+  }
+});
+
+test('mock bloated server fails token budget gate', async () => {
+  const mock = await createMockMcpServer('bloated');
+  try {
+    const report = await benchmarkMcpServer({
+      url: mock.url,
+      token: mock.token,
+      coldRuns: 1,
+      warmRuns: 2,
+      callRuns: 4,
+      maxTokens: 4000,
+      maxTokensGate: 4000,
+    });
+    assert.equal(report.exitCode, 1);
+    assert.ok(report.toolsList.schemaTokens > 4000);
+    assert.ok(report.toolsList.rawBytes > 16384);
+    assert.equal(report.toolsList.largestTools.length, 3);
+  } finally {
+    await mock.close();
+  }
+});
+
+test('mock insecure-cors server flags wildcard+credentials and missing resource_metadata', async () => {
+  const mock = await createMockMcpServer('insecure-cors');
+  try {
+    const report = await benchmarkMcpServer({
+      url: mock.url,
+      token: mock.token,
+      coldRuns: 1,
+      warmRuns: 2,
+      callRuns: 4,
+      requireCors: true,
+      requireRfc9728: true,
+    });
+    assert.equal(report.exitCode, 1);
+    assert.equal(report.cors.wildcardWithCredentials, true);
+    assert.equal(report.cors.passed, false);
+    assert.equal(report.rfc9728.mode, 'bearer-no-metadata');
+  } finally {
+    await mock.close();
+  }
+});
+
+test('mock open server reports open-no-auth mode cleanly', async () => {
+  const mock = await createMockMcpServer('open');
+  try {
+    const report = await benchmarkMcpServer({
+      url: mock.url,
+      coldRuns: 2,
+      warmRuns: 3,
+      callRuns: 6,
+    });
+    assert.equal(report.exitCode, 0);
+    assert.equal(report.rfc9728.mode, 'open-no-auth');
+  } finally {
+    await mock.close();
+  }
+});
+
+test('auth-gated server without token still completes RFC 9728 and CORS checks', async () => {
+  const mock = await createMockMcpServer('healthy');
+  try {
+    const report = await benchmarkMcpServer({
+      url: mock.url,
+      coldRuns: 1,
+      warmRuns: 2,
+      callRuns: 4,
+    });
+    assert.equal(report.initialize.authRequired, true);
+    assert.equal(report.toolsList.evaluated, false);
+    assert.equal(report.toolsCall.evaluated, false);
+    assert.equal(report.rfc9728.mode, 'rfc9728-compliant');
+    assert.equal(report.cors.passed, true);
+  } finally {
+    await mock.close();
+  }
+});
+
+test('skipToolCall and explicit tool override behave properly', async () => {
+  const mock = await createMockMcpServer('healthy');
+  try {
+    const skipped = await benchmarkMcpServer({
+      url: mock.url,
+      token: mock.token,
+      coldRuns: 1,
+      warmRuns: 2,
+      skipToolCall: true,
+    });
+    assert.equal(skipped.toolsCall.evaluated, false);
+    assert.match(skipped.toolsCall.reason, /skip-tool-call/i);
+
+    const explicit = await benchmarkMcpServer({
+      url: mock.url,
+      token: mock.token,
+      coldRuns: 1,
+      warmRuns: 2,
+      callRuns: 5,
+      tool: 'search_docs',
+      toolArgs: { query: 'mcp', limit: 2 },
+    });
+    assert.equal(explicit.toolsCall.evaluated, true);
+    assert.equal(explicit.toolsCall.toolName, 'search_docs');
+    assert.equal(explicit.toolsCall.succeeded, 5);
+  } finally {
+    await mock.close();
+  }
+});
+
+test('formatters emit valid text, JSON, and Markdown reports with funnel link', async () => {
+  const mock = await createMockMcpServer('healthy');
+  try {
+    const report = await benchmarkMcpServer({
+      url: mock.url,
+      token: mock.token,
+      coldRuns: 1,
+      warmRuns: 2,
+      callRuns: 4,
+    });
+    const text = formatReportText(report);
+    assert.match(text, /SLA Score:/);
+    assert.match(text, /RFC 9728/);
+    assert.match(text, /CORS Preflight:/);
+
+    const json = JSON.parse(formatReportJson(report));
+    assert.equal(json.version, VERSION);
+    assert.equal(json.score, report.score);
+
+    const md = formatReportMarkdown(report);
+    assert.match(md, /## MCP Server Benchmark/);
+    assert.match(md, /mcp-latency-and-sla-estimator/);
+  } finally {
+    await mock.close();
+  }
+});
+
+test('handles 307 redirect cleanly against local ephemeral server', async () => {
+  const mock = await createMockMcpServer('open');
+  const redirector = http.createServer((req, res) => {
+    res.writeHead(307, { Location: mock.url });
+    res.end();
+  });
+  await new Promise((resolve) => redirector.listen(0, '127.0.0.1', resolve));
+  const rPort = redirector.address().port;
+  try {
+    const report = await benchmarkMcpServer({
+      url: `http://127.0.0.1:${rPort}/old-mcp`,
+      coldRuns: 1,
+      warmRuns: 2,
+      callRuns: 4,
+    });
+    assert.equal(report.initialize.cold.succeeded, 1);
+    assert.equal(report.initialize.warm.succeeded, 2);
+  } finally {
+    redirector.closeAllConnections?.();
+    await new Promise((resolve) => redirector.close(resolve));
+    await mock.close();
+  }
+});
+
+test('runSelfTest library helper passes completely offline', async () => {
+  const res = await runSelfTest();
+  assert.equal(res.passed, true);
+  assert.equal(res.failed, 0);
+  assert.ok(res.total >= 10);
+});
+
+test('CLI --version and --help return exit code 0', () => {
+  const v = runCli(['--version']);
+  assert.equal(v.status, 0);
+  assert.equal(v.stdout.trim(), VERSION);
+
+  const h = runCli(['--help']);
+  assert.equal(h.status, 0);
+  assert.match(h.stdout, /mcp-server-benchmark/);
+  assert.match(h.stdout, /--mock/);
+});
+
+test('CLI --self-test returns exit code 0', () => {
+  const res = runCli(['--self-test']);
+  assert.equal(res.status, 0);
+  assert.match(res.stdout, /Self-test: .* passed/);
+});
+
+test('CLI --mock healthy --format json and --output --quiet work cleanly', () => {
+  const tmpFile = path.join(os.tmpdir(), `mcp-bench-test-${Date.now()}.json`);
+  try {
+    const res = runCli(['--mock', 'healthy', '--cold-runs', '2', '--warm-runs', '4', '--call-runs', '8', '--format', 'json', '--output', tmpFile, '--quiet']);
+    assert.equal(res.status, 0, res.stderr);
+    assert.equal(res.stdout.trim(), '');
+    const parsed = JSON.parse(fs.readFileSync(tmpFile, 'utf8'));
+    assert.equal(parsed.verdict, 'PASS');
+    assert.ok(parsed.score >= 90);
+  } finally {
+    fs.rmSync(tmpFile, { force: true });
+  }
+});
+
+test('CLI --mock slow fails with exit code 1 when --max-p95-ms is tight', () => {
+  const res = runCli(['--mock', 'slow', '--cold-runs', '1', '--warm-runs', '2', '--call-runs', '4', '--max-p95-ms', '80']);
+  assert.equal(res.status, 1);
+  assert.match(res.stdout, /FAIL/);
+});
+
+test('CLI invalid flags, unknown mock profile, and unreachable target exit with code 2', () => {
+  assert.equal(runCli([]).status, 2);
+  assert.equal(runCli(['--unknown-flag']).status, 2);
+  assert.equal(runCli(['--mock', 'does-not-exist']).status, 2);
+  assert.equal(runCli(['http://127.0.0.1:1/mcp', '--timeout-ms', '600', '--cold-runs', '1']).status, 2);
+});

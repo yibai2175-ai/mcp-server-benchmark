@@ -1,0 +1,1705 @@
+import http from 'node:http';
+import https from 'node:https';
+import { performance } from 'node:perf_hooks';
+
+export const VERSION = '1.0.0';
+export const PROTOCOL_VERSION = '2025-06-18';
+
+export const DEFAULTS = Object.freeze({
+  coldRuns: 3,
+  warmRuns: 10,
+  callRuns: 20,
+  concurrency: 4,
+  timeoutMs: 10000,
+  minScore: 75,
+  maxTokens: 4000,
+  maxBytes: 16384,
+  targetRps: 20,
+  origin: 'https://example.com',
+  protocolVersion: PROTOCOL_VERSION,
+  autoSelectReadonly: true,
+});
+
+export const MOCK_PROFILES = Object.freeze([
+  'healthy',
+  'sse',
+  'slow',
+  'bloated',
+  'insecure-cors',
+  'open',
+]);
+
+function round2(value) {
+  if (!Number.isFinite(value)) return 0;
+  return Math.round(value * 100) / 100;
+}
+
+/**
+ * Nearest-rank percentile on a pre-sorted ascending array of numbers.
+ */
+export function computePercentile(sortedValues, percentile) {
+  if (!Array.isArray(sortedValues) || sortedValues.length === 0) return 0;
+  const p = Math.min(100, Math.max(0, Number(percentile) || 0));
+  if (p === 0) return round2(sortedValues[0]);
+  const index = Math.ceil((p / 100) * sortedValues.length) - 1;
+  const clamped = Math.min(sortedValues.length - 1, Math.max(0, index));
+  return round2(sortedValues[clamped]);
+}
+
+/**
+ * Summarize an array of millisecond latency samples.
+ */
+export function summarizeLatencies(samples) {
+  const valid = (Array.isArray(samples) ? samples : [])
+    .filter((v) => typeof v === 'number' && Number.isFinite(v) && v >= 0)
+    .sort((a, b) => a - b);
+
+  if (valid.length === 0) {
+    return { count: 0, minMs: 0, meanMs: 0, p50Ms: 0, p95Ms: 0, p99Ms: 0, maxMs: 0 };
+  }
+
+  const sum = valid.reduce((acc, v) => acc + v, 0);
+  return {
+    count: valid.length,
+    minMs: round2(valid[0]),
+    meanMs: round2(sum / valid.length),
+    p50Ms: computePercentile(valid, 50),
+    p95Ms: computePercentile(valid, 95),
+    p99Ms: computePercentile(valid, 99),
+    maxMs: round2(valid[valid.length - 1]),
+  };
+}
+
+/**
+ * Estimate LLM tokens for a JSON schema or response string.
+ * Uses a deterministic zero-dependency heuristic (~4 chars/token with JSON structural weighting).
+ */
+export function estimateTokens(input) {
+  const text = typeof input === 'string' ? input : JSON.stringify(input ?? '');
+  if (!text) return 0;
+  const charEstimate = Math.ceil(text.length / 4);
+  // Count JSON structural delimiters/punctuation that often split into standalone tokens.
+  const punctMatches = text.match(/[{}\[\]:,;"']/g);
+  const punctCount = punctMatches ? punctMatches.length : 0;
+  const adjusted = Math.ceil((charEstimate * 0.85) + (punctCount * 0.35));
+  return Math.max(charEstimate, adjusted);
+}
+
+/**
+ * Parse a JSON-RPC payload returned as either application/json or text/event-stream (SSE).
+ */
+export function parseSseJsonRpc(bodyText, contentType = '') {
+  const trimmed = String(bodyText || '').trim();
+  if (!trimmed) {
+    return { transport: 'empty', payload: null, events: 0 };
+  }
+
+  const lowerCt = String(contentType || '').toLowerCase();
+  const looksLikeSse =
+    lowerCt.includes('text/event-stream') ||
+    trimmed.startsWith('event:') ||
+    trimmed.startsWith('data:');
+
+  if (!looksLikeSse) {
+    try {
+      return { transport: 'json', payload: JSON.parse(trimmed), events: 1 };
+    } catch {
+      return { transport: 'invalid', payload: null, events: 0 };
+    }
+  }
+
+  const lines = trimmed.split(/\r?\n/);
+  const dataChunks = [];
+  let current = [];
+
+  for (const line of lines) {
+    if (line.startsWith('data:')) {
+      current.push(line.slice(5).trimStart());
+    } else if (line.trim() === '' && current.length > 0) {
+      dataChunks.push(current.join('\n'));
+      current = [];
+    }
+  }
+  if (current.length > 0) {
+    dataChunks.push(current.join('\n'));
+  }
+
+  let lastPayload = null;
+  let parsedEvents = 0;
+  for (const chunk of dataChunks) {
+    if (!chunk || chunk === '[DONE]') continue;
+    try {
+      lastPayload = JSON.parse(chunk);
+      parsedEvents += 1;
+    } catch {
+      // Ignore non-JSON SSE control payloads
+    }
+  }
+
+  return {
+    transport: parsedEvents > 0 ? 'sse' : 'invalid',
+    payload: lastPayload,
+    events: parsedEvents,
+  };
+}
+
+/**
+ * Parse RFC 9728 WWW-Authenticate header parameters.
+ */
+export function parseWwwAuthenticate(headerValue) {
+  const raw = Array.isArray(headerValue) ? headerValue.join(', ') : String(headerValue || '').trim();
+  if (!raw) {
+    return {
+      present: false,
+      scheme: null,
+      params: {},
+      resourceMetadataUrl: null,
+      raw: '',
+    };
+  }
+
+  const schemeMatch = raw.match(/^\s*([A-Za-z0-9!#$%&'*+.^_`|~-]+)/);
+  const scheme = schemeMatch ? schemeMatch[1] : null;
+  const params = {};
+
+  const paramRegex = /([A-Za-z0-9_-]+)\s*=\s*(?:"([^"]*)"|([^\s,]+))/g;
+  let match;
+  while ((match = paramRegex.exec(raw)) !== null) {
+    const key = match[1].toLowerCase();
+    params[key] = match[2] !== undefined ? match[2] : match[3];
+  }
+
+  return {
+    present: true,
+    scheme,
+    params,
+    resourceMetadataUrl: params.resource_metadata || null,
+    raw,
+  };
+}
+
+/**
+ * Pick a safe read-only zero-required-arg tool from tools/list if available.
+ */
+export function selectReadOnlyTool(tools) {
+  if (!Array.isArray(tools) || tools.length === 0) return null;
+
+  const isZeroArg = (tool) => {
+    const req = tool?.inputSchema?.required;
+    return !Array.isArray(req) || req.length === 0;
+  };
+
+  const explicitReadOnly = tools.find(
+    (t) => t?.name && t?.annotations?.readOnlyHint === true && isZeroArg(t)
+  );
+  if (explicitReadOnly) return explicitReadOnly.name;
+
+  return null;
+}
+
+function getHeader(headers, name) {
+  if (!headers) return '';
+  const target = name.toLowerCase();
+  const value = headers[target];
+  if (Array.isArray(value)) return value.join(', ');
+  return value !== undefined && value !== null ? String(value) : '';
+}
+
+function parseHeaderList(raw) {
+  return String(raw || '')
+    .split(',')
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
+}
+
+function sendHttpRequest({
+  url,
+  method = 'POST',
+  headers = {},
+  body = null,
+  agent = false,
+  timeoutMs = DEFAULTS.timeoutMs,
+  redirectsLeft = 3,
+}) {
+  return new Promise((resolve, reject) => {
+    let parsed;
+    try {
+      parsed = new URL(url);
+    } catch (err) {
+      reject(new Error(`Invalid URL: ${url} (${err.message})`));
+      return;
+    }
+
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      reject(new Error(`Unsupported protocol: ${parsed.protocol}. Expected http: or https:`));
+      return;
+    }
+
+    const transport = parsed.protocol === 'https:' ? https : http;
+    const payloadBuffer =
+      body === null || body === undefined
+        ? null
+        : Buffer.isBuffer(body)
+          ? body
+          : Buffer.from(typeof body === 'string' ? body : JSON.stringify(body), 'utf8');
+
+    const reqHeaders = { ...headers };
+    if (payloadBuffer !== null && !Object.keys(reqHeaders).some((k) => k.toLowerCase() === 'content-length')) {
+      reqHeaders['Content-Length'] = String(payloadBuffer.length);
+    }
+
+    const startedAt = performance.now();
+    let settled = false;
+
+    const finishError = (err) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    };
+
+    const req = transport.request(
+      parsed,
+      {
+        method,
+        headers: reqHeaders,
+        agent,
+        timeout: timeoutMs,
+      },
+      (res) => {
+        const status = res.statusCode || 0;
+        const location = getHeader(res.headers, 'location');
+        if (
+          redirectsLeft > 0 &&
+          [301, 302, 303, 307, 308].includes(status) &&
+          location
+        ) {
+          res.resume();
+          const nextUrl = new URL(location, parsed).toString();
+          settled = true;
+          sendHttpRequest({
+            url: nextUrl,
+            method,
+            headers,
+            body,
+            agent,
+            timeoutMs,
+            redirectsLeft: redirectsLeft - 1,
+          }).then(resolve, reject);
+          return;
+        }
+
+        const chunks = [];
+        res.on('data', (chunk) => chunks.push(chunk));
+        res.on('end', () => {
+          if (settled) return;
+          settled = true;
+          const elapsedMs = performance.now() - startedAt;
+          const rawBuffer = Buffer.concat(chunks);
+          resolve({
+            status,
+            headers: res.headers,
+            rawText: rawBuffer.toString('utf8'),
+            rawBytes: rawBuffer.length,
+            latencyMs: elapsedMs,
+            url: parsed.toString(),
+          });
+        });
+        res.on('error', finishError);
+      }
+    );
+
+    req.on('timeout', () => {
+      req.destroy(new Error(`Request timed out after ${timeoutMs}ms: ${method} ${parsed.toString()}`));
+    });
+    req.on('error', finishError);
+
+    if (payloadBuffer !== null) {
+      req.write(payloadBuffer);
+    }
+    req.end();
+  });
+}
+
+function buildInitializeBody(id = 1, protocolVersion = PROTOCOL_VERSION) {
+  return {
+    jsonrpc: '2.0',
+    id,
+    method: 'initialize',
+    params: {
+      protocolVersion,
+      capabilities: {},
+      clientInfo: {
+        name: 'mcp-server-benchmark',
+        version: VERSION,
+      },
+    },
+  };
+}
+
+function buildBaseHeaders({ token, extraHeaders, protocolVersion, sessionId, cold }) {
+  const headers = {
+    Accept: 'application/json, text/event-stream',
+    'Content-Type': 'application/json',
+    'MCP-Protocol-Version': protocolVersion,
+    'User-Agent': `mcp-server-benchmark/${VERSION}`,
+  };
+  if (cold) {
+    headers.Connection = 'close';
+    headers['Cache-Control'] = 'no-cache';
+  }
+  if (sessionId) {
+    headers['Mcp-Session-Id'] = sessionId;
+  }
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
+  }
+  if (extraHeaders && typeof extraHeaders === 'object') {
+    for (const [k, v] of Object.entries(extraHeaders)) {
+      headers[k] = String(v);
+    }
+  }
+  return headers;
+}
+
+function gradeFromScore(score) {
+  if (score >= 90) return 'A';
+  if (score >= 80) return 'B';
+  if (score >= 70) return 'C';
+  if (score >= 60) return 'D';
+  return 'F';
+}
+
+function scoreLinearRange(value, fullAt, zeroAt) {
+  if (value <= fullAt) return 1;
+  if (value >= zeroAt) return 0;
+  return 1 - (value - fullAt) / (zeroAt - fullAt);
+}
+
+/**
+ * Compute transparent 0-100 SLA score across the 6 benchmark dimensions.
+ */
+export function computeSlaScore(metrics, options = {}) {
+  const maxTokens = Number(options.maxTokens ?? DEFAULTS.maxTokens);
+  const maxBytes = Number(options.maxBytes ?? DEFAULTS.maxBytes);
+  const targetRps = Number(options.targetRps ?? DEFAULTS.targetRps);
+
+  const findings = [];
+  const breakdown = [];
+
+  // 1. Warm initialize latency (p95) — 25 pts
+  if (metrics.initialize?.warm?.count > 0 && metrics.initialize.warm.succeeded > 0) {
+    const p95 = metrics.initialize.warm.latency.p95Ms;
+    const errRate = metrics.initialize.warm.failed / metrics.initialize.warm.count;
+    let ratio = scoreLinearRange(p95, 150, 1500);
+    if (errRate > 0) ratio *= Math.max(0, 1 - errRate * 1.5);
+    const points = round2(ratio * 25);
+    breakdown.push({
+      category: 'warm_initialize',
+      label: 'Warm initialize latency (p95)',
+      points,
+      maxPoints: 25,
+      evaluated: true,
+      detail: `${p95}ms p95${errRate > 0 ? `, ${(errRate * 100).toFixed(1)}% errors` : ''}`,
+    });
+    if (p95 > 500) {
+      findings.push({
+        severity: p95 > 1000 ? 'high' : 'medium',
+        category: 'warm_initialize',
+        message: `Warm initialize p95 is ${p95}ms (target <=150ms for optimal SLA).`,
+      });
+    }
+    if (errRate > 0) {
+      findings.push({
+        severity: 'high',
+        category: 'warm_initialize',
+        message: `${metrics.initialize.warm.failed}/${metrics.initialize.warm.count} warm initialize requests failed.`,
+      });
+    }
+  } else {
+    const detail = metrics.initialize?.authRequired
+      ? 'Skipped (401 auth required; provide --token)'
+      : 'Not evaluated';
+    breakdown.push({
+      category: 'warm_initialize',
+      label: 'Warm initialize latency (p95)',
+      points: 0,
+      maxPoints: 25,
+      evaluated: false,
+      detail,
+    });
+    if (metrics.initialize?.authRequired) {
+      findings.push({
+        severity: 'low',
+        category: 'warm_initialize',
+        message: 'Server requires auth for initialize; pass --token to benchmark authenticated RPC phases.',
+      });
+    }
+  }
+
+  // 2. Cold-start initialize latency (p95) & cold/warm ratio — 15 pts
+  if (metrics.initialize?.cold?.count > 0 && metrics.initialize.cold.succeeded > 0) {
+    const coldP95 = metrics.initialize.cold.latency.p95Ms;
+    const coldWarmRatio = metrics.initialize.coldWarmRatio || 1;
+    let ratio = scoreLinearRange(coldP95, 400, 3000);
+    if (coldWarmRatio > 5 && coldP95 > 200) {
+      ratio *= 0.85;
+      findings.push({
+        severity: 'medium',
+        category: 'cold_initialize',
+        message: `Cold/warm initialize ratio is ${coldWarmRatio}x (cold p95 ${coldP95}ms). Consider min-instances=1 or connection warm-up.`,
+      });
+    } else if (coldP95 > 1000) {
+      findings.push({
+        severity: coldP95 > 2000 ? 'high' : 'medium',
+        category: 'cold_initialize',
+        message: `Cold-start initialize p95 is ${coldP95}ms (target <=400ms).`,
+      });
+    }
+    const errRate = metrics.initialize.cold.failed / metrics.initialize.cold.count;
+    if (errRate > 0) ratio *= Math.max(0, 1 - errRate * 1.5);
+    const points = round2(ratio * 15);
+    breakdown.push({
+      category: 'cold_initialize',
+      label: 'Cold-start initialize latency (p95)',
+      points,
+      maxPoints: 15,
+      evaluated: true,
+      detail: `${coldP95}ms p95 (${coldWarmRatio}x warm)`,
+    });
+  } else {
+    breakdown.push({
+      category: 'cold_initialize',
+      label: 'Cold-start initialize latency (p95)',
+      points: 0,
+      maxPoints: 15,
+      evaluated: false,
+      detail: metrics.initialize?.authRequired
+        ? 'Skipped (401 auth required; provide --token)'
+        : 'Not evaluated',
+    });
+  }
+
+  // 3. tools/list payload size & schema token estimate — 20 pts
+  if (metrics.toolsList?.evaluated) {
+    const tokens = metrics.toolsList.schemaTokens;
+    const bytes = metrics.toolsList.rawBytes;
+    const tokenRatio = scoreLinearRange(tokens, maxTokens, maxTokens * 3);
+    const byteRatio = scoreLinearRange(bytes, maxBytes, maxBytes * 3);
+    const ratio = (tokenRatio * 0.65) + (byteRatio * 0.35);
+    const points = round2(ratio * 20);
+    breakdown.push({
+      category: 'tools_list',
+      label: 'tools/list bytes & schema tokens',
+      points,
+      maxPoints: 20,
+      evaluated: true,
+      detail: `${metrics.toolsList.toolCount} tools, ${bytes} B, ~${tokens} tokens`,
+    });
+    if (tokens > maxTokens) {
+      findings.push({
+        severity: tokens > maxTokens * 2 ? 'high' : 'medium',
+        category: 'tools_list',
+        message: `tools/list schema estimate (~${tokens} tokens) exceeds budget (${maxTokens} tokens). Slim descriptions or split tools.`,
+      });
+    }
+    if (bytes > maxBytes) {
+      findings.push({
+        severity: bytes > maxBytes * 2 ? 'high' : 'medium',
+        category: 'tools_list',
+        message: `tools/list payload (${bytes} bytes) exceeds byte budget (${maxBytes} bytes).`,
+      });
+    }
+  } else {
+    breakdown.push({
+      category: 'tools_list',
+      label: 'tools/list bytes & schema tokens',
+      points: 0,
+      maxPoints: 20,
+      evaluated: false,
+      detail: metrics.toolsList?.reason || 'Not evaluated',
+    });
+  }
+
+  // 4. tools/call throughput (req/s) & error rate — 20 pts
+  if (metrics.toolsCall?.evaluated && metrics.toolsCall.totalRequests > 0) {
+    const rps = metrics.toolsCall.throughputRps;
+    const errRate = metrics.toolsCall.failed / metrics.toolsCall.totalRequests;
+    const rpsRatio = Math.min(1, rps / Math.max(1, targetRps));
+    const reliabilityRatio = Math.max(0, 1 - errRate * 2);
+    const ratio = (rpsRatio * 0.6 + 0.4 * reliabilityRatio) * reliabilityRatio;
+    const points = round2(Math.min(1, Math.max(0, ratio)) * 20);
+    breakdown.push({
+      category: 'tools_call',
+      label: 'tools/call throughput & reliability',
+      points,
+      maxPoints: 20,
+      evaluated: true,
+      detail: `${rps} req/s (${metrics.toolsCall.toolName}), ${(errRate * 100).toFixed(1)}% errors`,
+    });
+    if (errRate > 0) {
+      findings.push({
+        severity: errRate > 0.1 ? 'high' : 'medium',
+        category: 'tools_call',
+        message: `tools/call error rate is ${(errRate * 100).toFixed(1)}% (${metrics.toolsCall.failed}/${metrics.toolsCall.totalRequests}).`,
+      });
+    }
+    if (rps < targetRps) {
+      findings.push({
+        severity: rps < targetRps * 0.4 ? 'high' : 'medium',
+        category: 'tools_call',
+        message: `tools/call throughput (${rps} req/s) is below target (${targetRps} req/s).`,
+      });
+    }
+  } else {
+    breakdown.push({
+      category: 'tools_call',
+      label: 'tools/call throughput & reliability',
+      points: 0,
+      maxPoints: 20,
+      evaluated: false,
+      detail: metrics.toolsCall?.reason || 'Skipped',
+    });
+  }
+
+  // 5. RFC 9728 401 WWW-Authenticate overhead — 10 pts
+  if (metrics.rfc9728?.evaluated) {
+    const overheadMs = metrics.rfc9728.totalAuthChallengeOverheadMs;
+    let ratio = 0.5;
+    if (metrics.rfc9728.mode === 'rfc9728-compliant') {
+      ratio = metrics.rfc9728.metadataStatus === 200 ? 1 : 0.75;
+      if (overheadMs > 500) {
+        ratio *= 0.8;
+        findings.push({
+          severity: 'medium',
+          category: 'rfc9728',
+          message: `RFC 9728 challenge + metadata discovery took ${overheadMs}ms (target <=500ms).`,
+        });
+      }
+      if (metrics.rfc9728.metadataStatus !== 200) {
+        findings.push({
+          severity: 'medium',
+          category: 'rfc9728',
+          message: `resource_metadata URL returned HTTP ${metrics.rfc9728.metadataStatus || 'error'} instead of 200.`,
+        });
+      }
+    } else if (metrics.rfc9728.mode === 'open-no-auth') {
+      ratio = 0.8;
+      findings.push({
+        severity: 'low',
+        category: 'rfc9728',
+        message: 'Endpoint allows unauthenticated requests (open-no-auth). Fine for public demos; add RFC 9728 + OAuth 2.1 for protected tools.',
+      });
+    } else if (metrics.rfc9728.mode === 'bearer-no-metadata') {
+      ratio = 0.4;
+      findings.push({
+        severity: 'medium',
+        category: 'rfc9728',
+        message: '401 WWW-Authenticate is missing RFC 9728 resource_metadata="..." parameter.',
+      });
+    } else {
+      ratio = 0.2;
+      findings.push({
+        severity: 'high',
+        category: 'rfc9728',
+        message: `Unauthenticated probe returned HTTP ${metrics.rfc9728.unauthStatus} without valid RFC 9728 challenge.`,
+      });
+    }
+    const points = round2(ratio * 10);
+    breakdown.push({
+      category: 'rfc9728',
+      label: 'RFC 9728 401 challenge overhead',
+      points,
+      maxPoints: 10,
+      evaluated: true,
+      detail: `${metrics.rfc9728.mode} (${overheadMs}ms)`,
+    });
+  } else {
+    breakdown.push({
+      category: 'rfc9728',
+      label: 'RFC 9728 401 challenge overhead',
+      points: 0,
+      maxPoints: 10,
+      evaluated: false,
+      detail: 'Not evaluated',
+    });
+  }
+
+  // 6. CORS header verification — 10 pts
+  if (metrics.cors?.evaluated) {
+    let points = 0;
+    if (metrics.cors.wildcardWithCredentials) {
+      points = 0;
+      findings.push({
+        severity: 'high',
+        category: 'cors',
+        message: 'Insecure CORS: Access-Control-Allow-Origin: * combined with Access-Control-Allow-Credentials: true.',
+      });
+    } else if (metrics.cors.passed) {
+      points = 10;
+      if (!metrics.cors.exposesSessionId) {
+        points = 9;
+        findings.push({
+          severity: 'low',
+          category: 'cors',
+          message: 'CORS does not expose Mcp-Session-Id in Access-Control-Expose-Headers (browser clients may not read session IDs).',
+        });
+      }
+    } else {
+      let partial = 0;
+      if (metrics.cors.allowsOrigin) partial += 3;
+      if (metrics.cors.allowsPost) partial += 2;
+      if (metrics.cors.allowsContentType) partial += 1;
+      if (metrics.cors.allowsAuthHeader) partial += 1;
+      points = partial;
+      findings.push({
+        severity: 'medium',
+        category: 'cors',
+        message: `CORS preflight incomplete: ${metrics.cors.issues.join('; ') || 'missing required headers'}.`,
+      });
+    }
+    breakdown.push({
+      category: 'cors',
+      label: 'CORS preflight & MCP headers',
+      points: round2(points),
+      maxPoints: 10,
+      evaluated: true,
+      detail: metrics.cors.wildcardWithCredentials
+        ? 'INSECURE (* + credentials)'
+        : metrics.cors.passed
+          ? `PASS (${metrics.cors.preflightLatencyMs}ms)`
+          : `WARN (${metrics.cors.issues.length} issue(s))`,
+    });
+  } else {
+    breakdown.push({
+      category: 'cors',
+      label: 'CORS preflight & MCP headers',
+      points: 0,
+      maxPoints: 10,
+      evaluated: false,
+      detail: 'Not evaluated',
+    });
+  }
+
+  const evaluatedWeight = breakdown
+    .filter((b) => b.evaluated)
+    .reduce((acc, b) => acc + b.maxPoints, 0);
+  const rawPoints = breakdown
+    .filter((b) => b.evaluated)
+    .reduce((acc, b) => acc + b.points, 0);
+
+  const score = evaluatedWeight > 0 ? Math.round((rawPoints / evaluatedWeight) * 100) : 0;
+  const clampedScore = Math.max(0, Math.min(100, score));
+
+  return {
+    score: clampedScore,
+    grade: gradeFromScore(clampedScore),
+    evaluatedWeight,
+    rawPoints: round2(rawPoints),
+    maxPossibleWeight: 100,
+    breakdown,
+    findings,
+  };
+}
+
+/**
+ * Evaluate SLA gates against a benchmark report and determine verdict + exit code.
+ */
+export function evaluateGates(report, options = {}) {
+  const minScore = Number(options.minScore ?? DEFAULTS.minScore);
+  const maxP95Ms = options.maxP95Ms !== undefined && options.maxP95Ms !== null ? Number(options.maxP95Ms) : null;
+  const maxTokensGate = options.maxTokensGate !== undefined && options.maxTokensGate !== null ? Number(options.maxTokensGate) : null;
+  const minRps = options.minRps !== undefined && options.minRps !== null ? Number(options.minRps) : null;
+  const requireCors = Boolean(options.requireCors);
+  const requireRfc9728 = Boolean(options.requireRfc9728);
+  const strict = Boolean(options.strict);
+
+  const gateFailures = [];
+
+  if (report.score < minScore) {
+    gateFailures.push(`SLA score ${report.score} is below --min-score ${minScore}.`);
+  }
+  if (maxP95Ms !== null && report.initialize?.warm?.succeeded > 0) {
+    const p95 = report.initialize.warm.latency.p95Ms;
+    if (p95 > maxP95Ms) {
+      gateFailures.push(`Warm initialize p95 (${p95}ms) exceeds --max-p95-ms ${maxP95Ms}ms.`);
+    }
+  }
+  if (maxTokensGate !== null && report.toolsList?.evaluated) {
+    if (report.toolsList.schemaTokens > maxTokensGate) {
+      gateFailures.push(`tools/list tokens (~${report.toolsList.schemaTokens}) exceeds --max-tokens ${maxTokensGate}.`);
+    }
+  }
+  if (minRps !== null && report.toolsCall?.evaluated) {
+    if (report.toolsCall.throughputRps < minRps) {
+      gateFailures.push(`tools/call throughput (${report.toolsCall.throughputRps} req/s) is below --min-rps ${minRps}.`);
+    }
+  }
+  if (requireCors && !report.cors?.passed) {
+    gateFailures.push('CORS preflight verification failed (--require-cors).');
+  }
+  if (requireRfc9728 && report.rfc9728?.mode !== 'rfc9728-compliant') {
+    gateFailures.push(`RFC 9728 compliance required (--require-rfc9728), got mode=${report.rfc9728?.mode || 'unknown'}.`);
+  }
+  if (strict && Array.isArray(report.findings) && report.findings.length > 0) {
+    gateFailures.push(`--strict mode failed due to ${report.findings.length} finding(s).`);
+  }
+
+  const verdict = gateFailures.length > 0 ? 'FAIL' : report.findings.some((f) => f.severity === 'high') ? 'WARN' : 'PASS';
+  const exitCode = gateFailures.length > 0 ? 1 : 0;
+
+  return { verdict, exitCode, gateFailures };
+}
+
+function buildMockTools(profile) {
+  if (profile === 'bloated') {
+    const tools = [];
+    for (let i = 0; i < 18; i += 1) {
+      const filler = 'Detailed enterprise workflow orchestration schema documentation and parameter semantics for production multi-tenant automation pipelines. '.repeat(4);
+      const properties = {};
+      for (let p = 0; p < 8; p += 1) {
+        properties[`param_${p}`] = {
+          type: 'string',
+          description: `Parameter ${p} for operation ${i}. ${filler}`,
+        };
+      }
+      tools.push({
+        name: i === 0 ? 'health_check' : `workflow_operation_${i}`,
+        description: `Executes workflow operation ${i}. ${filler}`,
+        annotations: i === 0 ? { readOnlyHint: true } : { readOnlyHint: false },
+        inputSchema: {
+          type: 'object',
+          properties,
+          required: i === 0 ? [] : ['param_0'],
+        },
+      });
+    }
+    return tools;
+  }
+
+  return [
+    {
+      name: 'health_check',
+      description: 'Returns server health status and uptime metadata.',
+      annotations: { readOnlyHint: true },
+      inputSchema: { type: 'object', properties: {}, required: [] },
+    },
+    {
+      name: 'search_docs',
+      description: 'Search indexed documentation passages by keyword.',
+      annotations: { readOnlyHint: true },
+      inputSchema: {
+        type: 'object',
+        properties: {
+          query: { type: 'string', description: 'Search query string' },
+          limit: { type: 'integer', description: 'Max passages to return' },
+        },
+        required: ['query'],
+      },
+    },
+    {
+      name: 'create_ticket',
+      description: 'Create a tracked issue ticket with dry_run support.',
+      annotations: { readOnlyHint: false, destructiveHint: false },
+      inputSchema: {
+        type: 'object',
+        properties: {
+          title: { type: 'string', description: 'Ticket title' },
+          dry_run: { type: 'boolean', description: 'Preview without mutating state' },
+        },
+        required: ['title'],
+      },
+    },
+  ];
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * Start a local ephemeral mock Streamable HTTP MCP server for offline CI & tests.
+ */
+export async function createMockMcpServer(profile = 'healthy', options = {}) {
+  const chosen = MOCK_PROFILES.includes(profile) ? profile : null;
+  if (!chosen) {
+    throw new Error(`Unknown mock profile "${profile}". Expected one of: ${MOCK_PROFILES.join(', ')}`);
+  }
+
+  const tools = buildMockTools(chosen);
+  const expectedToken = options.token || 'mock-benchmark-token';
+  const requireAuth = chosen !== 'open';
+  const useSse = chosen === 'sse';
+  let coldSeen = false;
+  let sessionSeq = 1;
+
+  const server = http.createServer(async (req, res) => {
+    const reqUrl = new URL(req.url || '/', `http://${req.headers.host || '127.0.0.1'}`);
+    const origin = req.headers.origin || '*';
+
+    const setCors = () => {
+      if (chosen === 'insecure-cors') {
+        res.setHeader('Access-Control-Allow-Origin', '*');
+        res.setHeader('Access-Control-Allow-Credentials', 'true');
+        res.setHeader('Access-Control-Allow-Methods', 'GET, POST');
+        res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+        return;
+      }
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS');
+      res.setHeader(
+        'Access-Control-Allow-Headers',
+        'Content-Type, Authorization, Mcp-Session-Id, MCP-Protocol-Version'
+      );
+      res.setHeader('Access-Control-Expose-Headers', 'Mcp-Session-Id, WWW-Authenticate');
+      res.setHeader('Access-Control-Max-Age', '86400');
+    };
+
+    setCors();
+
+    if (req.method === 'OPTIONS') {
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+
+    if (reqUrl.pathname === '/.well-known/oauth-protected-resource') {
+      if (chosen === 'slow') await sleep(180);
+      const addr = server.address();
+      const port = typeof addr === 'object' && addr ? addr.port : 0;
+      const body = JSON.stringify({
+        resource: `http://127.0.0.1:${port}/mcp`,
+        authorization_servers: [`http://127.0.0.1:${port}`],
+        bearer_methods_supported: ['header'],
+        scopes_supported: ['mcp:read', 'mcp:write'],
+      });
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(body);
+      return;
+    }
+
+    if (reqUrl.pathname !== '/mcp') {
+      res.writeHead(404, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Not Found' }));
+      return;
+    }
+
+    if (requireAuth) {
+      const auth = String(req.headers.authorization || '');
+      if (auth !== `Bearer ${expectedToken}`) {
+        if (chosen === 'slow') await sleep(360);
+        const addr = server.address();
+        const port = typeof addr === 'object' && addr ? addr.port : 0;
+        const challenge =
+          chosen === 'insecure-cors'
+            ? 'Bearer realm="mock-mcp"'
+            : `Bearer resource_metadata="http://127.0.0.1:${port}/.well-known/oauth-protected-resource", scope="mcp:read"`;
+        res.writeHead(401, {
+          'Content-Type': 'application/json',
+          'WWW-Authenticate': challenge,
+        });
+        res.end(JSON.stringify({ error: 'unauthorized', message: 'Valid Bearer token required' }));
+        return;
+      }
+    }
+
+    if (req.method !== 'POST') {
+      res.writeHead(405, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Method Not Allowed' }));
+      return;
+    }
+
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    let rpc;
+    try {
+      rpc = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    } catch {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } }));
+      return;
+    }
+
+    let result;
+    const responseHeaders = {};
+
+    if (rpc.method === 'initialize') {
+      if (chosen === 'slow') {
+        const delay = coldSeen ? 380 : 950;
+        coldSeen = true;
+        await sleep(delay);
+      }
+      if (chosen !== 'insecure-cors') {
+        responseHeaders['Mcp-Session-Id'] = `mock-session-${sessionSeq++}`;
+      }
+      result = {
+        protocolVersion: PROTOCOL_VERSION,
+        capabilities: { tools: { listChanged: false } },
+        serverInfo: { name: `mock-mcp-${chosen}`, version: VERSION },
+      };
+    } else if (rpc.method === 'tools/list') {
+      if (chosen === 'slow') await sleep(180);
+      result = { tools };
+    } else if (rpc.method === 'tools/call') {
+      if (chosen === 'slow') await sleep(260);
+      const toolName = rpc.params?.name;
+      const found = tools.find((t) => t.name === toolName);
+      if (!found) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          jsonrpc: '2.0',
+          id: rpc.id ?? null,
+          error: { code: -32602, message: `Unknown tool: ${toolName}` },
+        }));
+        return;
+      }
+      result = {
+        content: [{ type: 'text', text: JSON.stringify({ ok: true, tool: toolName, profile: chosen }) }],
+        isError: false,
+      };
+    } else if (rpc.method === 'ping') {
+      result = {};
+    } else {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        jsonrpc: '2.0',
+        id: rpc.id ?? null,
+        error: { code: -32601, message: `Method not found: ${rpc.method}` },
+      }));
+      return;
+    }
+
+    const payload = JSON.stringify({ jsonrpc: '2.0', id: rpc.id ?? null, result });
+    if (useSse) {
+      responseHeaders['Content-Type'] = 'text/event-stream';
+      res.writeHead(200, responseHeaders);
+      res.end(`event: message\ndata: ${payload}\n\n`);
+      return;
+    }
+    responseHeaders['Content-Type'] = 'application/json';
+    res.writeHead(200, responseHeaders);
+    res.end(payload);
+  });
+
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', resolve);
+  });
+
+  const addr = server.address();
+  const port = typeof addr === 'object' && addr ? addr.port : 0;
+
+  return {
+    server,
+    port,
+    profile: chosen,
+    token: expectedToken,
+    url: `http://127.0.0.1:${port}/mcp`,
+    close: () =>
+      new Promise((resolve) => {
+        server.closeAllConnections?.();
+        server.close(() => resolve());
+      }),
+  };
+}
+
+/**
+ * Run a full benchmark against a Streamable HTTP MCP server endpoint.
+ */
+export async function benchmarkMcpServer(options = {}) {
+  const url = String(options.url || '').trim();
+  if (!url) {
+    throw new Error('Target MCP URL is required.');
+  }
+  const parsedUrl = new URL(url);
+  if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
+    throw new Error(`Unsupported URL protocol: ${parsedUrl.protocol}`);
+  }
+
+  const coldRuns = Math.max(1, Number(options.coldRuns ?? DEFAULTS.coldRuns));
+  const warmRuns = Math.max(1, Number(options.warmRuns ?? DEFAULTS.warmRuns));
+  const callRuns = Math.max(0, Number(options.callRuns ?? DEFAULTS.callRuns));
+  const concurrency = Math.max(1, Number(options.concurrency ?? DEFAULTS.concurrency));
+  const timeoutMs = Math.max(500, Number(options.timeoutMs ?? DEFAULTS.timeoutMs));
+  const protocolVersion = options.protocolVersion || DEFAULTS.protocolVersion;
+  const origin = options.origin || DEFAULTS.origin;
+  const token = options.token || null;
+  const extraHeaders = options.headers || {};
+  const toolNameOverride = options.tool || null;
+  const toolArgsOverride = options.toolArgs && typeof options.toolArgs === 'object' ? options.toolArgs : {};
+  const skipToolCall = Boolean(options.skipToolCall);
+  const autoSelectReadonly = options.autoSelectReadonly !== false;
+
+  const keepAliveAgent =
+    parsedUrl.protocol === 'https:'
+      ? new https.Agent({ keepAlive: true, maxSockets: Math.max(4, concurrency) })
+      : new http.Agent({ keepAlive: true, maxSockets: Math.max(4, concurrency) });
+
+  try {
+    // 1. Cold-start initialize runs (fresh TCP/TLS handshake each call)
+    const coldSamples = [];
+    let coldSucceeded = 0;
+    let coldFailed = 0;
+    let authRequired = false;
+    let sessionId = null;
+    let serverInfo = null;
+    let transportDetected = 'unknown';
+
+    for (let i = 0; i < coldRuns; i += 1) {
+      const headers = buildBaseHeaders({
+        token,
+        extraHeaders,
+        protocolVersion,
+        sessionId: null,
+        cold: true,
+      });
+      const res = await sendHttpRequest({
+        url,
+        method: 'POST',
+        headers,
+        body: buildInitializeBody(`cold-${i + 1}`, protocolVersion),
+        agent: false,
+        timeoutMs,
+      });
+
+      if (res.status === 401 || res.status === 403) {
+        coldFailed += 1;
+        authRequired = true;
+        break;
+      }
+
+      const parsed = parseSseJsonRpc(res.rawText, getHeader(res.headers, 'content-type'));
+      if (res.status >= 200 && res.status < 300 && parsed.payload && !parsed.payload.error) {
+        coldSamples.push(res.latencyMs);
+        coldSucceeded += 1;
+        transportDetected = parsed.transport;
+        if (!sessionId) {
+          const sid = getHeader(res.headers, 'mcp-session-id');
+          if (sid) sessionId = sid;
+        }
+        if (!serverInfo && parsed.payload.result?.serverInfo) {
+          serverInfo = parsed.payload.result.serverInfo;
+        }
+      } else {
+        coldFailed += 1;
+      }
+    }
+
+    // 2. Warm initialize runs (persistent keep-alive socket)
+    const warmSamples = [];
+    let warmSucceeded = 0;
+    let warmFailed = 0;
+
+    if (!authRequired) {
+      for (let i = 0; i < warmRuns; i += 1) {
+        const headers = buildBaseHeaders({
+          token,
+          extraHeaders,
+          protocolVersion,
+          sessionId: null,
+          cold: false,
+        });
+        const res = await sendHttpRequest({
+          url,
+          method: 'POST',
+          headers,
+          body: buildInitializeBody(`warm-${i + 1}`, protocolVersion),
+          agent: keepAliveAgent,
+          timeoutMs,
+        });
+
+        if (res.status === 401 || res.status === 403) {
+          warmFailed += 1;
+          authRequired = true;
+          break;
+        }
+
+        const parsed = parseSseJsonRpc(res.rawText, getHeader(res.headers, 'content-type'));
+        if (res.status >= 200 && res.status < 300 && parsed.payload && !parsed.payload.error) {
+          warmSamples.push(res.latencyMs);
+          warmSucceeded += 1;
+          if (!sessionId) {
+            const sid = getHeader(res.headers, 'mcp-session-id');
+            if (sid) sessionId = sid;
+          }
+          if (!serverInfo && parsed.payload.result?.serverInfo) {
+            serverInfo = parsed.payload.result.serverInfo;
+          }
+        } else {
+          warmFailed += 1;
+        }
+      }
+    }
+
+    const coldLatency = summarizeLatencies(coldSamples);
+    const warmLatency = summarizeLatencies(warmSamples);
+    const coldWarmRatio =
+      warmLatency.p50Ms > 0 && coldLatency.p50Ms > 0
+        ? round2(coldLatency.p50Ms / warmLatency.p50Ms)
+        : 0;
+
+    // 3. tools/list byte size & schema token estimate
+    let toolsList = {
+      evaluated: false,
+      reason: authRequired ? 'Skipped (401 auth required; provide --token)' : 'Not executed',
+      latencyMs: 0,
+      status: 0,
+      rawBytes: 0,
+      schemaBytes: 0,
+      rawTokens: 0,
+      schemaTokens: 0,
+      toolCount: 0,
+      avgBytesPerTool: 0,
+      tokensPerTool: 0,
+      largestTools: [],
+    };
+    let discoveredTools = [];
+
+    if (!authRequired) {
+      const headers = buildBaseHeaders({
+        token,
+        extraHeaders,
+        protocolVersion,
+        sessionId,
+        cold: false,
+      });
+      const res = await sendHttpRequest({
+        url,
+        method: 'POST',
+        headers,
+        body: { jsonrpc: '2.0', id: 'tools-list-1', method: 'tools/list', params: {} },
+        agent: keepAliveAgent,
+        timeoutMs,
+      });
+      const parsed = parseSseJsonRpc(res.rawText, getHeader(res.headers, 'content-type'));
+      if (res.status >= 200 && res.status < 300 && parsed.payload?.result?.tools) {
+        discoveredTools = Array.isArray(parsed.payload.result.tools)
+          ? parsed.payload.result.tools
+          : [];
+        const schemaJson = JSON.stringify(discoveredTools);
+        const schemaBytes = Buffer.byteLength(schemaJson, 'utf8');
+        const schemaTokens = estimateTokens(schemaJson);
+        const rawTokens = estimateTokens(res.rawText);
+        const sizedTools = discoveredTools
+          .map((t) => {
+            const serialized = JSON.stringify(t);
+            return {
+              name: t.name || 'unnamed',
+              bytes: Buffer.byteLength(serialized, 'utf8'),
+              tokens: estimateTokens(serialized),
+            };
+          })
+          .sort((a, b) => b.bytes - a.bytes)
+          .slice(0, 3);
+
+        toolsList = {
+          evaluated: true,
+          reason: null,
+          latencyMs: round2(res.latencyMs),
+          status: res.status,
+          rawBytes: res.rawBytes,
+          schemaBytes,
+          rawTokens,
+          schemaTokens,
+          toolCount: discoveredTools.length,
+          avgBytesPerTool: discoveredTools.length > 0 ? Math.round(schemaBytes / discoveredTools.length) : 0,
+          tokensPerTool: discoveredTools.length > 0 ? Math.round(schemaTokens / discoveredTools.length) : 0,
+          largestTools: sizedTools,
+        };
+      } else {
+        toolsList.status = res.status;
+        toolsList.latencyMs = round2(res.latencyMs);
+        toolsList.reason = parsed.payload?.error?.message || `HTTP ${res.status} on tools/list`;
+      }
+    }
+
+    // 4. tools/call throughput (req/s)
+    const selectedTool =
+      toolNameOverride || (autoSelectReadonly ? selectReadOnlyTool(discoveredTools) : null);
+
+    let toolsCall = {
+      evaluated: false,
+      reason: authRequired
+        ? 'Skipped (401 auth required; provide --token)'
+        : skipToolCall
+          ? 'Skipped (--skip-tool-call)'
+          : callRuns === 0
+            ? 'Skipped (callRuns=0)'
+            : 'No safe read-only zero-arg tool found (pass --tool <name>)',
+      toolName: selectedTool || null,
+      concurrency,
+      totalRequests: 0,
+      succeeded: 0,
+      failed: 0,
+      durationMs: 0,
+      throughputRps: 0,
+      latency: summarizeLatencies([]),
+    };
+
+    if (!authRequired && !skipToolCall && callRuns > 0 && selectedTool) {
+      const callSamples = [];
+      let succeeded = 0;
+      let failed = 0;
+      let nextIdx = 0;
+
+      const batchStartedAt = performance.now();
+      const workerCount = Math.min(concurrency, callRuns);
+
+      const worker = async () => {
+        while (true) {
+          const current = nextIdx;
+          nextIdx += 1;
+          if (current >= callRuns) break;
+
+          const headers = buildBaseHeaders({
+            token,
+            extraHeaders,
+            protocolVersion,
+            sessionId,
+            cold: false,
+          });
+          try {
+            const res = await sendHttpRequest({
+              url,
+              method: 'POST',
+              headers,
+              body: {
+                jsonrpc: '2.0',
+                id: `call-${current + 1}`,
+                method: 'tools/call',
+                params: {
+                  name: selectedTool,
+                  arguments: toolArgsOverride,
+                },
+              },
+              agent: keepAliveAgent,
+              timeoutMs,
+            });
+            const parsed = parseSseJsonRpc(res.rawText, getHeader(res.headers, 'content-type'));
+            if (
+              res.status >= 200 &&
+              res.status < 300 &&
+              parsed.payload &&
+              !parsed.payload.error &&
+              parsed.payload.result?.isError !== true
+            ) {
+              succeeded += 1;
+              callSamples.push(res.latencyMs);
+            } else {
+              failed += 1;
+            }
+          } catch {
+            failed += 1;
+          }
+        }
+      };
+
+      await Promise.all(Array.from({ length: workerCount }, () => worker()));
+      const durationMs = Math.max(0.01, performance.now() - batchStartedAt);
+      const throughputRps = round2((succeeded / durationMs) * 1000);
+
+      toolsCall = {
+        evaluated: true,
+        reason: null,
+        toolName: selectedTool,
+        concurrency: workerCount,
+        totalRequests: callRuns,
+        succeeded,
+        failed,
+        durationMs: round2(durationMs),
+        throughputRps,
+        latency: summarizeLatencies(callSamples),
+      };
+    }
+
+    // 5. RFC 9728 401 WWW-Authenticate overhead check (always strips Authorization)
+    const unauthHeaders = buildBaseHeaders({
+      token: null,
+      extraHeaders: {},
+      protocolVersion,
+      sessionId: null,
+      cold: false,
+    });
+    const unauthRes = await sendHttpRequest({
+      url,
+      method: 'POST',
+      headers: unauthHeaders,
+      body: buildInitializeBody('unauth-probe', protocolVersion),
+      agent: keepAliveAgent,
+      timeoutMs,
+    });
+
+    const wwwAuthRaw = getHeader(unauthRes.headers, 'www-authenticate');
+    const wwwAuth = parseWwwAuthenticate(wwwAuthRaw);
+
+    let metadataUrl = wwwAuth.resourceMetadataUrl || null;
+    let metadataStatus = null;
+    let metadataLatencyMs = 0;
+    let metadataBytes = 0;
+
+    if (metadataUrl) {
+      try {
+        const metaRes = await sendHttpRequest({
+          url: metadataUrl,
+          method: 'GET',
+          headers: { Accept: 'application/json', 'User-Agent': `mcp-server-benchmark/${VERSION}` },
+          agent: keepAliveAgent,
+          timeoutMs,
+        });
+        metadataStatus = metaRes.status;
+        metadataLatencyMs = round2(metaRes.latencyMs);
+        metadataBytes = metaRes.rawBytes;
+      } catch {
+        metadataStatus = 0;
+      }
+    }
+
+    let rfcMode = 'other';
+    if (unauthRes.status === 401 && wwwAuth.present && wwwAuth.resourceMetadataUrl) {
+      rfcMode = 'rfc9728-compliant';
+    } else if (unauthRes.status === 401 && wwwAuth.present) {
+      rfcMode = 'bearer-no-metadata';
+    } else if (unauthRes.status >= 200 && unauthRes.status < 300) {
+      rfcMode = 'open-no-auth';
+    }
+
+    const rfc9728 = {
+      evaluated: true,
+      mode: rfcMode,
+      unauthStatus: unauthRes.status,
+      unauthLatencyMs: round2(unauthRes.latencyMs),
+      hasWwwAuthenticate: wwwAuth.present,
+      wwwAuthenticateHeader: wwwAuth.raw,
+      hasResourceMetadataParam: Boolean(wwwAuth.resourceMetadataUrl),
+      resourceMetadataUrl: metadataUrl,
+      metadataStatus,
+      metadataLatencyMs,
+      metadataBytes,
+      totalAuthChallengeOverheadMs: round2(unauthRes.latencyMs + metadataLatencyMs),
+    };
+
+    // 6. CORS preflight header verification
+    const corsRes = await sendHttpRequest({
+      url,
+      method: 'OPTIONS',
+      headers: {
+        Origin: origin,
+        'Access-Control-Request-Method': 'POST',
+        'Access-Control-Request-Headers': 'content-type, authorization, mcp-session-id',
+        'User-Agent': `mcp-server-benchmark/${VERSION}`,
+      },
+      agent: keepAliveAgent,
+      timeoutMs,
+    });
+
+    const acao = getHeader(corsRes.headers, 'access-control-allow-origin').trim();
+    const acac = getHeader(corsRes.headers, 'access-control-allow-credentials').trim().toLowerCase() === 'true';
+    const allowMethods = parseHeaderList(getHeader(corsRes.headers, 'access-control-allow-methods'));
+    const allowHeaders = parseHeaderList(getHeader(corsRes.headers, 'access-control-allow-headers'));
+    const exposeHeaders = parseHeaderList(getHeader(corsRes.headers, 'access-control-expose-headers'));
+    const maxAgeRaw = getHeader(corsRes.headers, 'access-control-max-age').trim();
+
+    const allowsOrigin = acao === '*' || acao.toLowerCase() === origin.toLowerCase();
+    const allowsPost = allowMethods.includes('*') || allowMethods.includes('post');
+    const allowsContentType = allowHeaders.includes('*') || allowHeaders.includes('content-type');
+    const allowsAuthHeader = allowHeaders.includes('*') || allowHeaders.includes('authorization');
+    const allowsSessionHeader = allowHeaders.includes('*') || allowHeaders.includes('mcp-session-id');
+    const exposesSessionId = exposeHeaders.includes('*') || exposeHeaders.includes('mcp-session-id');
+    const exposesWwwAuth = exposeHeaders.includes('*') || exposeHeaders.includes('www-authenticate');
+    const wildcardWithCredentials = acao === '*' && acac;
+
+    const corsIssues = [];
+    if (wildcardWithCredentials) corsIssues.push('wildcard ACAO with Allow-Credentials: true');
+    if (!allowsOrigin) corsIssues.push('missing/mismatched Access-Control-Allow-Origin');
+    if (!allowsPost) corsIssues.push('POST missing from Access-Control-Allow-Methods');
+    if (!allowsContentType) corsIssues.push('content-type missing from Access-Control-Allow-Headers');
+    if (!allowsAuthHeader) corsIssues.push('authorization missing from Access-Control-Allow-Headers');
+    if (!allowsSessionHeader) corsIssues.push('mcp-session-id missing from Access-Control-Allow-Headers');
+
+    const cors = {
+      evaluated: true,
+      corsStatus: corsRes.status,
+      preflightLatencyMs: round2(corsRes.latencyMs),
+      allowOriginHeader: acao,
+      allowsOrigin,
+      allowsPost,
+      allowsContentType,
+      allowsAuthHeader,
+      allowsSessionHeader,
+      exposesSessionId,
+      exposesWwwAuth,
+      maxAgeSeconds: maxAgeRaw ? Number(maxAgeRaw) : null,
+      wildcardWithCredentials,
+      issues: corsIssues,
+      passed: corsIssues.length === 0,
+    };
+
+    const metrics = {
+      initialize: {
+        authRequired,
+        transport: transportDetected,
+        serverInfo,
+        cold: {
+          count: coldSucceeded + coldFailed,
+          succeeded: coldSucceeded,
+          failed: coldFailed,
+          latency: coldLatency,
+        },
+        warm: {
+          count: warmSucceeded + warmFailed,
+          succeeded: warmSucceeded,
+          failed: warmFailed,
+          latency: warmLatency,
+        },
+        coldWarmRatio,
+      },
+      toolsList,
+      toolsCall,
+      rfc9728,
+      cors,
+    };
+
+    const sla = computeSlaScore(metrics, {
+      maxTokens: options.maxTokens ?? DEFAULTS.maxTokens,
+      maxBytes: options.maxBytes ?? DEFAULTS.maxBytes,
+      targetRps: options.targetRps ?? DEFAULTS.targetRps,
+    });
+
+    const report = {
+      tool: 'mcp-server-benchmark',
+      version: VERSION,
+      timestamp: new Date().toISOString(),
+      target: url,
+      protocolVersion,
+      score: sla.score,
+      grade: sla.grade,
+      evaluatedWeight: sla.evaluatedWeight,
+      rawPoints: sla.rawPoints,
+      maxPossibleWeight: sla.maxPossibleWeight,
+      breakdown: sla.breakdown,
+      findings: sla.findings,
+      ...metrics,
+    };
+
+    const gates = evaluateGates(report, {
+      minScore: options.minScore ?? DEFAULTS.minScore,
+      maxP95Ms: options.maxP95Ms,
+      maxTokensGate: options.maxTokensGate,
+      minRps: options.minRps,
+      requireCors: options.requireCors,
+      requireRfc9728: options.requireRfc9728,
+      strict: options.strict,
+    });
+
+    return {
+      ...report,
+      verdict: gates.verdict,
+      exitCode: gates.exitCode,
+      gateFailures: gates.gateFailures,
+    };
+  } finally {
+    keepAliveAgent.destroy();
+  }
+}
+
+/**
+ * Format benchmark report as compact terminal text.
+ */
+export function formatReportText(report) {
+  const lines = [
+    `mcp-server-benchmark v${report.version}`,
+    `Target:  ${report.target}`,
+    `Verdict: ${report.verdict}  |  SLA Score: ${report.score}/100 (Grade ${report.grade})`,
+    '',
+    'Initialize Latency (ms):',
+    `  Cold (${report.initialize.cold.succeeded}/${report.initialize.cold.count} ok): p50=${report.initialize.cold.latency.p50Ms}  p95=${report.initialize.cold.latency.p95Ms}  p99=${report.initialize.cold.latency.p99Ms}`,
+    `  Warm (${report.initialize.warm.succeeded}/${report.initialize.warm.count} ok): p50=${report.initialize.warm.latency.p50Ms}  p95=${report.initialize.warm.latency.p95Ms}  p99=${report.initialize.warm.latency.p99Ms}`,
+    `  Cold/Warm ratio: ${report.initialize.coldWarmRatio}x  |  Transport: ${report.initialize.transport}`,
+    '',
+    'tools/list Payload:',
+    report.toolsList.evaluated
+      ? `  ${report.toolsList.toolCount} tools | ${report.toolsList.rawBytes} B raw | ${report.toolsList.schemaBytes} B schema | ~${report.toolsList.schemaTokens} tokens (${report.toolsList.latencyMs}ms)`
+      : `  ${report.toolsList.reason}`,
+    '',
+    'tools/call Throughput:',
+    report.toolsCall.evaluated
+      ? `  ${report.toolsCall.toolName}: ${report.toolsCall.throughputRps} req/s (${report.toolsCall.succeeded}/${report.toolsCall.totalRequests} ok, conc=${report.toolsCall.concurrency}, p95=${report.toolsCall.latency.p95Ms}ms)`
+      : `  ${report.toolsCall.reason}`,
+    '',
+    'RFC 9728 & Auth Overhead:',
+    `  mode=${report.rfc9728.mode} | unauth=${report.rfc9728.unauthStatus} (${report.rfc9728.unauthLatencyMs}ms) | metadata=${report.rfc9728.metadataStatus ?? 'n/a'} (${report.rfc9728.metadataLatencyMs}ms) | total=${report.rfc9728.totalAuthChallengeOverheadMs}ms`,
+    '',
+    'CORS Preflight:',
+    `  passed=${report.cors.passed} | status=${report.cors.corsStatus} | latency=${report.cors.preflightLatencyMs}ms | exposeSessionId=${report.cors.exposesSessionId} | wildcard+creds=${report.cors.wildcardWithCredentials}`,
+  ];
+
+  if (report.breakdown?.length) {
+    lines.push('', 'SLA Score Breakdown:');
+    for (const item of report.breakdown) {
+      const scoreText = item.evaluated ? `${item.points}/${item.maxPoints}` : `skip/${item.maxPoints}`;
+      lines.push(`  [${scoreText}] ${item.label} - ${item.detail}`);
+    }
+  }
+
+  if (report.findings?.length) {
+    lines.push('', 'Findings:');
+    for (const f of report.findings) {
+      lines.push(`  [${f.severity.toUpperCase()}] ${f.category}: ${f.message}`);
+    }
+  }
+
+  if (report.gateFailures?.length) {
+    lines.push('', 'Gate Failures:');
+    for (const g of report.gateFailures) {
+      lines.push(`  - ${g}`);
+    }
+  }
+
+  return lines.join('\n');
+}
+
+/**
+ * Format benchmark report as pretty JSON.
+ */
+export function formatReportJson(report) {
+  return JSON.stringify(report, null, 2);
+}
+
+/**
+ * Format benchmark report as GitHub-flavored Markdown.
+ */
+export function formatReportMarkdown(report) {
+  const badge = report.verdict === 'PASS' ? 'PASS' : report.verdict === 'WARN' ? 'WARN' : 'FAIL';
+  const lines = [
+    `## MCP Server Benchmark — ${badge} (${report.score}/100, Grade ${report.grade})`,
+    '',
+    `- **Target:** \`${report.target}\``,
+    `- **Transport:** \`${report.initialize.transport}\` | **Protocol:** \`${report.protocolVersion}\``,
+    `- **Cold/Warm Ratio:** \`${report.initialize.coldWarmRatio}x\``,
+    '',
+    '### Metrics Summary',
+    '',
+    '| Metric | Value |',
+    '| :--- | :--- |',
+    `| Cold \`initialize\` (p50 / p95 / p99) | ${report.initialize.cold.latency.p50Ms}ms / ${report.initialize.cold.latency.p95Ms}ms / ${report.initialize.cold.latency.p99Ms}ms |`,
+    `| Warm \`initialize\` (p50 / p95 / p99) | ${report.initialize.warm.latency.p50Ms}ms / ${report.initialize.warm.latency.p95Ms}ms / ${report.initialize.warm.latency.p99Ms}ms |`,
+    `| \`tools/list\` Payload & Tokens | ${report.toolsList.evaluated ? `${report.toolsList.toolCount} tools, ${report.toolsList.rawBytes} B, ~${report.toolsList.schemaTokens} tokens` : report.toolsList.reason} |`,
+    `| \`tools/call\` Throughput | ${report.toolsCall.evaluated ? `${report.toolsCall.throughputRps} req/s (\`${report.toolsCall.toolName}\`, p95 ${report.toolsCall.latency.p95Ms}ms)` : report.toolsCall.reason} |`,
+    `| RFC 9728 \`401\` Challenge | \`${report.rfc9728.mode}\` (${report.rfc9728.totalAuthChallengeOverheadMs}ms total overhead) |`,
+    `| CORS Preflight | ${report.cors.passed ? 'PASS' : 'FAIL'} (status ${report.cors.corsStatus}, ${report.cors.preflightLatencyMs}ms) |`,
+    '',
+    '### SLA Score Breakdown',
+    '',
+    '| Category | Points | Detail |',
+    '| :--- | :--- | :--- |',
+  ];
+
+  for (const item of report.breakdown || []) {
+    const pts = item.evaluated ? `${item.points} / ${item.maxPoints}` : `skipped (${item.maxPoints})`;
+    lines.push(`| ${item.label} | ${pts} | ${item.detail} |`);
+  }
+
+  if (report.findings?.length) {
+    lines.push('', '### Findings', '');
+    for (const f of report.findings) {
+      lines.push(`- **${f.severity.toUpperCase()}** (\`${f.category}\`): ${f.message}`);
+    }
+  }
+
+  if (report.gateFailures?.length) {
+    lines.push('', '### Gate Failures', '');
+    for (const g of report.gateFailures) {
+      lines.push(`- ${g}`);
+    }
+  }
+
+  lines.push(
+    '',
+    '---',
+    '_Model latency budgets interactively with the [MCP Latency & SLA Estimator](https://yibai2175-ai.github.io/tools/mcp-latency-and-sla-estimator/)._'
+  );
+
+  return lines.join('\n');
+}
+
+/**
+ * Offline self-test against ephemeral local mock MCP servers (zero external network).
+ */
+export async function runSelfTest() {
+  const results = [];
+  const record = (name, ok, detail = '') => results.push({ name, ok: Boolean(ok), detail });
+
+  // Pure unit checks
+  record('percentile-basic', computePercentile([10, 20, 30, 40, 50], 95) === 50);
+  record('token-estimate-positive', estimateTokens('{"name":"ping"}') >= 4);
+  record(
+    'sse-parse',
+    parseSseJsonRpc('event: message\ndata: {"jsonrpc":"2.0","id":1,"result":{"ok":true}}\n\n', 'text/event-stream')
+      .payload?.result?.ok === true
+  );
+  record(
+    'www-auth-rfc9728',
+    parseWwwAuthenticate('Bearer resource_metadata="https://example.com/.well-known/oauth-protected-resource"')
+      .resourceMetadataUrl === 'https://example.com/.well-known/oauth-protected-resource'
+  );
+
+  // Healthy mock server end-to-end
+  const healthy = await createMockMcpServer('healthy');
+  try {
+    const rep = await benchmarkMcpServer({
+      url: healthy.url,
+      token: healthy.token,
+      coldRuns: 2,
+      warmRuns: 4,
+      callRuns: 8,
+      concurrency: 2,
+      minScore: 80,
+    });
+    record('healthy-pass', rep.exitCode === 0 && rep.score >= 85, `score=${rep.score}`);
+    record('healthy-rfc9728', rep.rfc9728.mode === 'rfc9728-compliant', rep.rfc9728.mode);
+    record('healthy-cors', rep.cors.passed === true, JSON.stringify(rep.cors.issues));
+    record('healthy-tools-list', rep.toolsList.toolCount === 3 && rep.toolsList.schemaTokens > 0);
+    record('healthy-throughput', rep.toolsCall.throughputRps > 0, `rps=${rep.toolsCall.throughputRps}`);
+  } finally {
+    await healthy.close();
+  }
+
+  // Bloated mock server token budget check
+  const bloated = await createMockMcpServer('bloated');
+  try {
+    const rep = await benchmarkMcpServer({
+      url: bloated.url,
+      token: bloated.token,
+      coldRuns: 1,
+      warmRuns: 2,
+      callRuns: 4,
+      maxTokens: 4000,
+    });
+    record('bloated-detected', rep.toolsList.schemaTokens > 4000, `tokens=${rep.toolsList.schemaTokens}`);
+  } finally {
+    await bloated.close();
+  }
+
+  // Insecure CORS mock server check
+  const insecure = await createMockMcpServer('insecure-cors');
+  try {
+    const rep = await benchmarkMcpServer({
+      url: insecure.url,
+      token: insecure.token,
+      coldRuns: 1,
+      warmRuns: 2,
+      callRuns: 4,
+      requireCors: true,
+    });
+    record('insecure-cors-flagged', rep.cors.wildcardWithCredentials === true && rep.exitCode === 1);
+  } finally {
+    await insecure.close();
+  }
+
+  const failed = results.filter((r) => !r.ok);
+  return {
+    passed: failed.length === 0,
+    total: results.length,
+    failed: failed.length,
+    results,
+  };
+}

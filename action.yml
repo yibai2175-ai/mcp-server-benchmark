@@ -1,0 +1,233 @@
+name: 'MCP Server Benchmark'
+description: 'Zero-dependency Node 22 benchmark for Streamable HTTP MCP servers: cold/warm initialize latency (p50/p95/p99), tools/list bytes & token payload, tools/call throughput, RFC 9728 overhead, CORS & SLA score.'
+author: 'Yibai Studio / ActionBridge Labs'
+branding:
+  icon: 'activity'
+  color: 'blue'
+
+inputs:
+  url:
+    description: 'Target Streamable HTTP MCP endpoint URL (e.g. https://your-server.example/mcp). Omit when using mock-profile.'
+    required: false
+    default: ''
+  mock-profile:
+    description: 'Optional local ephemeral mock profile for offline CI: healthy, sse, slow, bloated, insecure-cors, or open'
+    required: false
+    default: ''
+  token:
+    description: 'Optional Bearer token for authenticated MCP benchmarking'
+    required: false
+    default: ''
+  cold-runs:
+    description: 'Number of cold-start initialize samples'
+    required: false
+    default: '3'
+  warm-runs:
+    description: 'Number of warm keep-alive initialize samples'
+    required: false
+    default: '10'
+  call-runs:
+    description: 'Number of tools/call requests for throughput benchmark'
+    required: false
+    default: '20'
+  concurrency:
+    description: 'Concurrent workers for tools/call benchmark'
+    required: false
+    default: '4'
+  tool:
+    description: 'Explicit tool name to call during throughput benchmark (defaults to safe readOnlyHint zero-arg tool)'
+    required: false
+    default: ''
+  tool-args:
+    description: 'JSON object arguments for the benchmarked tool'
+    required: false
+    default: '{}'
+  min-score:
+    description: 'Minimum passing SLA score (0-100)'
+    required: false
+    default: '75'
+  max-p95-ms:
+    description: 'Optional maximum allowed warm initialize p95 latency in ms'
+    required: false
+    default: ''
+  max-tokens:
+    description: 'Optional maximum allowed tools/list schema token estimate'
+    required: false
+    default: '4000'
+  min-rps:
+    description: 'Optional minimum required tools/call throughput (req/s)'
+    required: false
+    default: ''
+  require-cors:
+    description: 'Fail if CORS preflight verification fails'
+    required: false
+    default: 'false'
+  require-rfc9728:
+    description: 'Fail if 401 WWW-Authenticate is missing RFC 9728 resource_metadata'
+    required: false
+    default: 'false'
+  strict:
+    description: 'Fail on any finding (including low severity notes)'
+    required: false
+    default: 'false'
+  node-version:
+    description: 'Node.js version to run the zero-dependency benchmark'
+    required: false
+    default: '22'
+
+outputs:
+  score:
+    description: 'SLA score from 0 to 100'
+    value: ${{ steps.bench.outputs.score }}
+  grade:
+    description: 'SLA grade (A, B, C, D, or F)'
+    value: ${{ steps.bench.outputs.grade }}
+  verdict:
+    description: 'Benchmark verdict (PASS, WARN, or FAIL)'
+    value: ${{ steps.bench.outputs.verdict }}
+  warm-p95-ms:
+    description: 'Warm initialize p95 latency in milliseconds'
+    value: ${{ steps.bench.outputs.warm-p95-ms }}
+  cold-p95-ms:
+    description: 'Cold-start initialize p95 latency in milliseconds'
+    value: ${{ steps.bench.outputs.cold-p95-ms }}
+  tools-bytes:
+    description: 'Raw byte size of tools/list response'
+    value: ${{ steps.bench.outputs.tools-bytes }}
+  tools-tokens:
+    description: 'Estimated schema tokens for tools/list'
+    value: ${{ steps.bench.outputs.tools-tokens }}
+  throughput-rps:
+    description: 'tools/call throughput in requests per second'
+    value: ${{ steps.bench.outputs.throughput-rps }}
+  rfc9728-mode:
+    description: 'Detected RFC 9728 auth mode'
+    value: ${{ steps.bench.outputs.rfc9728-mode }}
+  cors-passed:
+    description: 'Whether CORS preflight verification passed (true/false)'
+    value: ${{ steps.bench.outputs.cors-passed }}
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Setup Node.js
+      uses: actions/setup-node@v4
+      with:
+        node-version: ${{ inputs.node-version }}
+
+    - name: Run MCP Server Benchmark
+      id: bench
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        INPUT_URL: ${{ inputs.url }}
+        INPUT_MOCK_PROFILE: ${{ inputs.mock-profile }}
+        INPUT_TOKEN: ${{ inputs.token }}
+        INPUT_COLD_RUNS: ${{ inputs.cold-runs }}
+        INPUT_WARM_RUNS: ${{ inputs.warm-runs }}
+        INPUT_CALL_RUNS: ${{ inputs.call-runs }}
+        INPUT_CONCURRENCY: ${{ inputs.concurrency }}
+        INPUT_TOOL: ${{ inputs.tool }}
+        INPUT_TOOL_ARGS: ${{ inputs.tool-args }}
+        INPUT_MIN_SCORE: ${{ inputs.min-score }}
+        INPUT_MAX_P95_MS: ${{ inputs.max-p95-ms }}
+        INPUT_MAX_TOKENS: ${{ inputs.max-tokens }}
+        INPUT_MIN_RPS: ${{ inputs.min-rps }}
+        INPUT_REQUIRE_CORS: ${{ inputs.require-cors }}
+        INPUT_REQUIRE_RFC9728: ${{ inputs.require-rfc9728 }}
+        INPUT_STRICT: ${{ inputs.strict }}
+      run: |
+        set -euo pipefail
+
+        ARGS=()
+        if [ -n "${INPUT_MOCK_PROFILE}" ]; then
+          ARGS+=("--mock" "${INPUT_MOCK_PROFILE}")
+        elif [ -n "${INPUT_URL}" ]; then
+          ARGS+=("${INPUT_URL}")
+        else
+          echo "Error: Provide either 'url' or 'mock-profile'." >&2
+          exit 2
+        fi
+
+        ARGS+=(
+          "--cold-runs" "${INPUT_COLD_RUNS}"
+          "--warm-runs" "${INPUT_WARM_RUNS}"
+          "--call-runs" "${INPUT_CALL_RUNS}"
+          "--concurrency" "${INPUT_CONCURRENCY}"
+          "--min-score" "${INPUT_MIN_SCORE}"
+          "--format" "json"
+        )
+
+        if [ -n "${INPUT_TOKEN}" ]; then
+          export MCP_BENCH_TOKEN="${INPUT_TOKEN}"
+          ARGS+=("--token-env" "MCP_BENCH_TOKEN")
+        fi
+        if [ -n "${INPUT_TOOL}" ]; then
+          ARGS+=("--tool" "${INPUT_TOOL}" "--tool-args" "${INPUT_TOOL_ARGS}")
+        fi
+        if [ -n "${INPUT_MAX_P95_MS}" ]; then
+          ARGS+=("--max-p95-ms" "${INPUT_MAX_P95_MS}")
+        fi
+        if [ -n "${INPUT_MAX_TOKENS}" ]; then
+          ARGS+=("--max-tokens" "${INPUT_MAX_TOKENS}")
+        fi
+        if [ -n "${INPUT_MIN_RPS}" ]; then
+          ARGS+=("--min-rps" "${INPUT_MIN_RPS}")
+        fi
+        if [ "${INPUT_REQUIRE_CORS}" = "true" ]; then
+          ARGS+=("--require-cors")
+        fi
+        if [ "${INPUT_REQUIRE_RFC9728}" = "true" ]; then
+          ARGS+=("--require-rfc9728")
+        fi
+        if [ "${INPUT_STRICT}" = "true" ]; then
+          ARGS+=("--strict")
+        fi
+
+        REPORT_FILE="$(mktemp)"
+        trap 'rm -f "$REPORT_FILE"' EXIT
+
+        set +e
+        node "${ACTION_PATH}/bin/mcp-server-benchmark.mjs" "${ARGS[@]}" > "$REPORT_FILE"
+        BENCH_EXIT=$?
+        set -e
+
+        if [ "$BENCH_EXIT" -eq 2 ]; then
+          echo "mcp-server-benchmark failed to execute (exit 2)." >&2
+          exit 2
+        fi
+
+        node --input-type=module -e '
+          import fs from "node:fs";
+          import { pathToFileURL } from "node:url";
+          const { formatReportMarkdown } = await import(pathToFileURL(process.argv[2]).href);
+
+          const report = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+          const outputPath = process.env.GITHUB_OUTPUT;
+          const summaryPath = process.env.GITHUB_STEP_SUMMARY;
+
+          if (outputPath) {
+            const lines = [
+              `score=${report.score}`,
+              `grade=${report.grade}`,
+              `verdict=${report.verdict}`,
+              `warm-p95-ms=${report.initialize.warm.latency.p95Ms}`,
+              `cold-p95-ms=${report.initialize.cold.latency.p95Ms}`,
+              `tools-bytes=${report.toolsList.rawBytes}`,
+              `tools-tokens=${report.toolsList.schemaTokens}`,
+              `throughput-rps=${report.toolsCall.throughputRps}`,
+              `rfc9728-mode=${report.rfc9728.mode}`,
+              `cors-passed=${report.cors.passed}`,
+            ];
+            fs.appendFileSync(outputPath, lines.join("\n") + "\n");
+          }
+
+          const md = formatReportMarkdown(report);
+          if (summaryPath) {
+            fs.appendFileSync(summaryPath, md + "\n");
+          } else {
+            process.stdout.write(md + "\n");
+          }
+        ' "$REPORT_FILE" "${ACTION_PATH}/src/index.mjs"
+
+        exit "$BENCH_EXIT"

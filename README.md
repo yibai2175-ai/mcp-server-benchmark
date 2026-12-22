@@ -1,0 +1,168 @@
+# mcp-server-benchmark
+
+Zero-dependency **Node 22** CLI, ESM library, and composite **GitHub Action** to benchmark Streamable HTTP Model Context Protocol (`/mcp`) servers across cold-start vs warm `initialize` latency (`p50`/`p95`/`p99` ms), `tools/list` payload byte size & schema token estimate, `tools/call` throughput (`req/s`), RFC 9728 `401 WWW-Authenticate` overhead, CORS preflight headers, and an actionable **0–100 SLA score**.
+
+- **Interactive Estimator:** [MCP Latency & SLA Estimator](https://yibai2175-ai.github.io/tools/mcp-latency-and-sla-estimator/)
+- **Live Reference Server:** ActionBridge MCP `v2.1.0` — `https://actionbridge-mcp-hf3mflzhvq-de.a.run.app/mcp`
+- **License:** MIT (`Yibai Studio / ActionBridge Labs`)
+
+## What It Measures
+
+| Dimension | Weight | Metric & Behavior |
+| :--- | :---: | :--- |
+| Warm `initialize` latency | 25 pts | Persistent keep-alive socket `p50`/`p95`/`p99` ms & error rate |
+| Cold-start `initialize` latency | 15 pts | Fresh TCP/TLS connection (`agent: false`, `Connection: close`) `p95` ms & cold/warm ratio |
+| `tools/list` payload & tokens | 20 pts | Raw UTF-8 bytes, serialized schema bytes, heuristic token estimate (`~4 chars/token` + JSON structure weight), top 3 largest tools |
+| `tools/call` throughput | 20 pts | Concurrent `req/s` & error rate. Auto-selects a zero-required-arg `readOnlyHint: true` tool unless `--tool` is passed |
+| RFC 9728 `401` challenge overhead | 10 pts | Unauthenticated probe latency, `WWW-Authenticate` `resource_metadata="..."` parsing, and metadata fetch latency |
+| CORS preflight & MCP headers | 10 pts | `OPTIONS` preflight check for `Origin`, `POST`, `content-type`, `authorization`, `mcp-session-id`, `Access-Control-Expose-Headers`, and insecure `*` + `Allow-Credentials: true` |
+
+Supports both `application/json` and `text/event-stream` (SSE) Streamable HTTP responses, plus automatic `301`/`302`/`303`/`307`/`308` redirect handling.
+
+When a category is safely skipped (for example, an auth-gated server benchmarked without `--token`, or a server with no safe zero-arg `readOnlyHint` tool), the SLA score normalizes transparently across the evaluated weight.
+
+## Quick Start
+
+Requires Node.js `>=22.0.0`. Zero `npm install` dependencies.
+
+```bash
+# Run offline against the built-in ephemeral mock server
+node bin/mcp-server-benchmark.mjs --mock healthy
+
+# Benchmark a live Streamable HTTP MCP server with a Bearer token from env
+export MCP_TOKEN="your-token"
+node bin/mcp-server-benchmark.mjs https://your-server.example/mcp \
+  --token-env MCP_TOKEN \
+  --cold-runs 3 \
+  --warm-runs 10 \
+  --call-runs 20 \
+  --concurrency 4 \
+  --min-score 80 \
+  --max-p95-ms 250 \
+  --require-cors \
+  --require-rfc9728
+
+# Emit JSON or GitHub-flavored Markdown report
+node bin/mcp-server-benchmark.mjs --mock healthy --format md --output benchmark-report.md
+
+# Built-in offline self-test suite
+node bin/mcp-server-benchmark.mjs --self-test
+```
+
+### Exit Codes
+
+| Code | Meaning |
+| :---: | :--- |
+| `0` | `PASS` (or `WARN` without gate failure) — all SLA gates satisfied |
+| `1` | `FAIL` — SLA gate missed (`--min-score`, `--max-p95-ms`, `--max-tokens`, `--min-rps`, `--require-cors`, `--require-rfc9728`, or `--strict`) |
+| `2` | Usage error, invalid URL/mock profile, or unreachable target |
+
+## Built-In Mock Profiles (Offline CI)
+
+Test SLA gates and CI workflows with zero external network dependency using `--mock [profile]`:
+
+- `healthy` — Fast JSON MCP server, 3 slim tools (`readOnlyHint: true` on `health_check`), RFC 9728 `401` + `/.well-known/oauth-protected-resource`, full CORS with `Mcp-Session-Id` expose.
+- `sse` — Same healthy server responding with `text/event-stream` SSE payloads.
+- `slow` — Simulated cold-start and RPC latency delays (~950ms cold, ~380ms warm, ~260ms `tools/call`, ~540ms auth challenge overhead).
+- `bloated` — 18 verbose tool schemas exceeding default `4000`-token / `16 KB` context budgets.
+- `insecure-cors` — Flags `Access-Control-Allow-Origin: *` combined with `Access-Control-Allow-Credentials: true`, drops `Mcp-Session-Id`, and omits `resource_metadata` on `401`.
+- `open` — Unauthenticated public `/mcp` server (`open-no-auth`).
+
+Sample local fixture runs (`node bin/mcp-server-benchmark.mjs --mock <profile> --format json`):
+
+| Profile | Score (Grade) | Cold `p95` | Warm `p95` | `tools/list` | Throughput | RFC 9728 | CORS |
+| :--- | :---: | :---: | :---: | :---: | :---: | :--- | :---: |
+| `healthy` | **100** (A) | 17.27 ms | 2.56 ms | 920 B (~259 tok) | 738.85 req/s | `rfc9728-compliant` (1.73 ms) | PASS |
+| `slow` | **87** (B) | 969.41 ms | 391.21 ms | 920 B (~259 tok) | 14.9 req/s | `rfc9728-compliant` (545.13 ms) | PASS |
+| `bloated` | **80** (B) | 20.19 ms | 2.99 ms | 103,566 B (~25,878 tok) | 719.29 req/s | `rfc9728-compliant` (3.01 ms) | PASS |
+| `insecure-cors` | **84** (B) | 21.31 ms | 3.19 ms | 920 B (~259 tok) | 625.95 req/s | `bearer-no-metadata` (0.89 ms) | FAIL |
+
+## GitHub Action Usage
+
+Use the composite action in CI against a live staging endpoint or offline `mock-profile`. It posts a Markdown summary directly to `GITHUB_STEP_SUMMARY` and exposes outputs (`score`, `grade`, `verdict`, `warm-p95-ms`, `cold-p95-ms`, `tools-bytes`, `tools-tokens`, `throughput-rps`, `rfc9728-mode`, `cors-passed`).
+
+```yaml
+name: MCP SLA Benchmark
+on: [push, pull_request]
+
+jobs:
+  benchmark:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Benchmark MCP Server
+        id: bench
+        uses: yibai2175-ai/mcp-server-benchmark@v1.0.0
+        with:
+          url: ${{ secrets.MCP_STAGING_URL }}
+          token: ${{ secrets.MCP_BENCH_TOKEN }}
+          cold-runs: '3'
+          warm-runs: '10'
+          call-runs: '20'
+          concurrency: '4'
+          min-score: '80'
+          max-p95-ms: '300'
+          max-tokens: '4000'
+          require-cors: 'true'
+          require-rfc9728: 'true'
+```
+
+## ESM Library API
+
+```js
+import {
+  benchmarkMcpServer,
+  createMockMcpServer,
+  formatReportMarkdown,
+  formatReportText,
+} from 'mcp-server-benchmark';
+
+const mock = await createMockMcpServer('healthy');
+try {
+  const report = await benchmarkMcpServer({
+    url: mock.url,
+    token: mock.token,
+    coldRuns: 3,
+    warmRuns: 10,
+    callRuns: 20,
+    concurrency: 4,
+    minScore: 80,
+  });
+  console.log(formatReportText(report));
+} finally {
+  await mock.close();
+}
+```
+
+## CLI Flags
+
+- `--mock [profile]` — Local ephemeral server (`healthy|sse|slow|bloated|insecure-cors|open`)
+- `--format <text|json|md>` — Output format (default: `text`)
+- `--output <path>` / `--quiet` — Save report to file and optionally suppress stdout
+- `--cold-runs <n>` / `--warm-runs <n>` / `--call-runs <n>` / `--concurrency <n>` / `--timeout-ms <n>`
+- `--tool <name>` / `--tool-args <json>` / `--skip-tool-call` / `--no-auto-readonly`
+- `--token <bearer>` / `--token-env <ENV_VAR>` / `--header "Name: Value"` (repeatable)
+- `--origin <url>` — CORS preflight `Origin` header (default: `https://example.com`)
+- `--min-score <0-100>` / `--max-p95-ms <ms>` / `--max-tokens <n>` / `--max-bytes <n>` / `--target-rps <n>` / `--min-rps <n>`
+- `--require-cors` / `--require-rfc9728` / `--strict`
+- `--self-test` / `--version` / `--help`
+
+## Development & Tests
+
+```bash
+npm run check      # Syntax check library, CLI, and test suite
+npm test           # 26 offline tests (unit, mock MCP servers, redirects, formatters, CLI)
+npm run self-test  # Built-in 11-check offline self-test
+```
+
+## Production MCP Tools & Templates
+
+- **Free Interactive Estimator:** [MCP Latency & SLA Estimator](https://yibai2175-ai.github.io/tools/mcp-latency-and-sla-estimator/) — model cold-start penalties, `tools/list` context costs, and target `req/s` budgets before deploying.
+- **Live Remote Reference Server:** **ActionBridge MCP `v2.1.0`** at `https://actionbridge-mcp-hf3mflzhvq-de.a.run.app/mcp` — Streamable HTTP with RFC 9728 discovery and OAuth 2.1.
+- **Pack 06 `v5.0` — Production MCP OAuth 2.1 Server Templates:** [Get Pack 06 `v5.0` on Gumroad — `$19` with code `MCP19`](https://yibai4.gumroad.com/l/wzhtph) (slim, bounded tool schemas, RFC 9728 + OAuth 2.1 + PKCE `S256`, `readOnlyHint`/`dry_run` guards).
+- **Done-For-You 48-Hour MCP Audit, Slimming & OAuth 2.1 Sprint (`$149`):** [Book the 48h Sprint on Gumroad](https://yibai4.gumroad.com/l/tzjabr) — we benchmark your endpoint, cut schema token bloat, eliminate cold-start latency spikes, and ship RFC 9728 + OAuth 2.1 hardening in 48 hours.
+
+## License
+
+MIT — Copyright (c) 2026 Yibai Studio / ActionBridge Labs.
