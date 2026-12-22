@@ -3,7 +3,7 @@
 Zero-dependency **Node 22** CLI, ESM library, and composite **GitHub Action** to benchmark Streamable HTTP Model Context Protocol (`/mcp`) servers across cold-start vs warm `initialize` latency (`p50`/`p95`/`p99` ms), `tools/list` payload byte size & schema token estimate, `tools/call` throughput (`req/s`), RFC 9728 `401 WWW-Authenticate` overhead, CORS preflight headers, and an actionable **0–100 SLA score**.
 
 - **Interactive Estimator:** [MCP Latency & SLA Estimator](https://yibai2175-ai.github.io/tools/mcp-latency-and-sla-estimator/)
-- **Live Reference Server:** ActionBridge MCP `v2.1.0` — `https://actionbridge-mcp-hf3mflzhvq-de.a.run.app/mcp`
+- **Live Reference Server:** ActionBridge MCP `v2.2.0` (12 tools, 24-model `/lab v6.5`) — `https://actionbridge-mcp-hf3mflzhvq-de.a.run.app/mcp`
 - **License:** MIT (`Yibai Studio / ActionBridge Labs`)
 
 ## What It Measures
@@ -159,8 +159,8 @@ npm run self-test  # Built-in 11-check offline self-test
 ## Production MCP Tools & Templates
 
 - **Free Interactive Estimator:** [MCP Latency & SLA Estimator](https://yibai2175-ai.github.io/tools/mcp-latency-and-sla-estimator/) — model cold-start penalties, `tools/list` context costs, and target `req/s` budgets before deploying.
-- **Live Remote Reference Server:** **ActionBridge MCP `v2.1.0`** at `https://actionbridge-mcp-hf3mflzhvq-de.a.run.app/mcp` — Streamable HTTP with RFC 9728 discovery and OAuth 2.1.
-- **Pack 06 `v5.0` — Production MCP OAuth 2.1 Server Templates:** [Get Pack 06 `v5.0` on Gumroad — `$19` with code `MCP19`](https://yibai4.gumroad.com/l/wzhtph) (slim, bounded tool schemas, RFC 9728 + OAuth 2.1 + PKCE `S256`, `readOnlyHint`/`dry_run` guards).
+- **Live Remote Reference Server:** **ActionBridge MCP `v2.2.0`** (12 live read-only `/mcp` tools, 24-model `/lab v6.5`) at `https://actionbridge-mcp-hf3mflzhvq-de.a.run.app/mcp` — Streamable HTTP with RFC 9728 discovery and OAuth 2.1.
+- **Pack 06 `v6.0` — 22 Production MCP OAuth 2.1 Server Templates (66 Tools):** [Get Pack 06 `v6.0` on Gumroad — `$19` with code `MCP19`](https://yibai4.gumroad.com/l/wzhtph) (slim, bounded tool schemas, RFC 9728 + OAuth 2.1 + PKCE `S256`, `readOnlyHint`/`dry_run` guards).
 - **Done-For-You 48-Hour MCP Audit, Slimming & OAuth 2.1 Sprint (`$149`):** [Book the 48h Sprint on Gumroad](https://yibai4.gumroad.com/l/tzjabr) — we benchmark your endpoint, cut schema token bloat, eliminate cold-start latency spikes, and ship RFC 9728 + OAuth 2.1 hardening in 48 hours.
 
 ## License

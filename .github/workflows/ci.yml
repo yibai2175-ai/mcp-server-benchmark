@@ -1,0 +1,38 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        node-version: [22]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js ${{ matrix.node-version }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+
+      - name: Syntax check
+        run: npm run check
+
+      - name: Unit & integration tests
+        run: npm test
+
+      - name: Offline CLI smoke checks
+        run: |
+          set -euo pipefail
+          npm run self-test
+          node bin/mcp-server-benchmark.mjs --mock healthy --format json --cold-runs 1 --warm-runs 2 --call-runs 2 > /dev/null
+          echo "All CLI smoke checks passed."
