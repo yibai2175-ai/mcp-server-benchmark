@@ -6,7 +6,7 @@
 Zero-dependency **Node 22** CLI, ESM library, and composite **GitHub Action** to benchmark Streamable HTTP Model Context Protocol (`/mcp`) servers across cold-start vs warm `initialize` latency (`p50`/`p95`/`p99` ms), `tools/list` payload byte size & schema token estimate, `tools/call` throughput (`req/s`), RFC 9728 `401 WWW-Authenticate` overhead, CORS preflight headers, and an actionable **0–100 SLA score**.
 
 - **Interactive Estimator:** [MCP Latency & SLA Estimator](https://yibai2175-ai.github.io/tools/mcp-latency-and-sla-estimator/) ([JP](https://yibai2175-ai.github.io/jp/tools/mcp-latency-and-sla-estimator/)) · [`30/30` EN/JP Browser Tools](https://yibai2175-ai.github.io/tools/)
-- **Live Reference Server:** ActionBridge MCP `v2.2.0` (`actionbridge-mcp-00069-mmz`, `22` live read-only `/mcp` tools, `5,883 tok / 95/100 PASS` / `BURIED_NORMATIVE_CONSTRAINT` self-audit, 5-tab [`/playground`](https://actionbridge-mcp-hf3mflzhvq-de.a.run.app/playground) w/ `44` presets + 1-click Markdown Audit Report, 24-model `/lab v6.5`, [Glama MCP Connector](https://glama.ai/mcp/connectors/io.github.yibai2175-ai/actionbridge-mcp)) — `https://actionbridge-mcp-hf3mflzhvq-de.a.run.app/mcp`
+- **Live Reference Server:** ActionBridge MCP `v2.2.0` (`actionbridge-mcp-00074-v8b`, `22` live read-only `/mcp` tools, `5,883 tok / 95/100 PASS` / `BURIED_NORMATIVE_CONSTRAINT` self-audit, 5-tab [`/playground`](https://actionbridge-mcp-hf3mflzhvq-de.a.run.app/playground) w/ `44` presets + 1-click Markdown Audit Report, 24-model `/lab v6.5`, [Glama MCP Connector](https://glama.ai/mcp/connectors/io.github.yibai2175-ai/actionbridge-mcp)) — `https://actionbridge-mcp-hf3mflzhvq-de.a.run.app/mcp`
 - **Companion Compliance Probe (`57e4675`):** [`mcp-rfc9728-probe`](https://github.com/yibai2175-ai/mcp-rfc9728-probe) (`10` core RFC 9728 / OAuth 2.1 checks + `3` advisory checks: `HTTPS_DOWNGRADE_REDIRECT`, `BROWSER_ORIGIN_BLOCKED`, `SSRF_METADATA_TARGET`)
 - **License:** MIT (`Yibai Studio / ActionBridge Labs`)
 
@@ -207,20 +207,28 @@ try {
 - `--origin <url>` — CORS preflight `Origin` header (default: `https://example.com`)
 - `--min-score <0-100>` / `--max-p95-ms <ms>` / `--max-tokens <n>` / `--max-bytes <n>` / `--target-rps <n>` / `--min-rps <n>`
 - `--require-cors` / `--require-rfc9728` / `--strict`
+- `--allow-private` — Opt in to benchmarking private/IMDS/CGNAT/ULA/link-local targets (never permits non-`http(s)` schemes or credentialed `@` URLs)
 - `--self-test` / `--version` / `--help`
+
+### Outbound SSRF Egress Guard
+
+Before opening any socket (including redirects and RFC 9728 `resource_metadata` discovery fetches), `validateBenchmarkTargetUrl(url, { allowPrivate })` and `classifyBlockedSsrfHost(hostOrUrl)` reject:
+
+- Non-`http(s)` schemes (`file:`, `ftp:`, `gopher:`, `javascript:`, `data:`) and credentialed `@` URLs — **always blocked, even with `--allow-private` / `allowPrivate: true`**.
+- IMDS `169.254/16` (including decimal/hex/octal encodings), cloud metadata hostnames (`metadata.google.internal`, `metadata.goog`, `instance-data`, `instance-data.ec2.internal`), RFC 1918 (`10/8`, `172.16/12`, `192.168/16`), CGNAT `100.64/10`, unspecified `0.0.0.0`/`[::]`, IPv6 ULA `fc00::/7`, IPv6 link-local `fe80::/10` (with or without zone IDs), and private/loopback IPv4-mapped IPv6 (`::ffff:0:0/96`) or NAT64 (`64:ff9b::/96`) addresses — while sparing dev loopback (`localhost`, `*.localhost`, `127.0.0.1`, `[::1]`) and public HTTPS targets. Pass `--allow-private` (CLI) or `allowPrivate: true` (library) to explicitly benchmark private/internal endpoints.
 
 ## Development & Tests
 
 ```bash
 npm run check      # Syntax check library, CLI, and test suite
-npm test           # 33 offline tests (unit, mock MCP servers, redirects, advisories, formatters, CLI)
+npm test           # 49 offline tests (unit, SSRF egress guard, mock MCP servers, redirects, advisories, formatters, CLI)
 npm run self-test  # Built-in 14-check offline self-test
 ```
 
 ## Production MCP Tools & Templates
 
 - **Free Interactive Estimator:** [MCP Latency & SLA Estimator](https://yibai2175-ai.github.io/tools/mcp-latency-and-sla-estimator/) ([JP](https://yibai2175-ai.github.io/jp/tools/mcp-latency-and-sla-estimator/)) — model cold-start penalties, `tools/list` context costs, and target `req/s` budgets before deploying.
-- **Live Remote Reference Server:** **ActionBridge MCP `v2.2.0`** (`actionbridge-mcp-00069-mmz`, `22` live read-only `/mcp` tools, `5,883 tok / 95/100 PASS` / `BURIED_NORMATIVE_CONSTRAINT` self-audit, 5-tab `/playground` w/ `44` presets + 1-click Markdown Audit Report, 24-model `/lab v6.5`, [Glama MCP Connector](https://glama.ai/mcp/connectors/io.github.yibai2175-ai/actionbridge-mcp)) at `https://actionbridge-mcp-hf3mflzhvq-de.a.run.app/mcp` — Streamable HTTP with RFC 9728 discovery and OAuth 2.1.
+- **Live Remote Reference Server:** **ActionBridge MCP `v2.2.0`** (`actionbridge-mcp-00074-v8b`, `22` live read-only `/mcp` tools, `5,883 tok / 95/100 PASS` / `BURIED_NORMATIVE_CONSTRAINT` self-audit, 5-tab `/playground` w/ `44` presets + 1-click Markdown Audit Report, 24-model `/lab v6.5`, [Glama MCP Connector](https://glama.ai/mcp/connectors/io.github.yibai2175-ai/actionbridge-mcp)) at `https://actionbridge-mcp-hf3mflzhvq-de.a.run.app/mcp` — Streamable HTTP with RFC 9728 discovery and OAuth 2.1.
 - **Pack 06 `v6.0` — 22 Production MCP OAuth 2.1 Server Templates (66 Tools):** [Get Pack 06 `v6.0` on Gumroad — `$19` with code `MCP19`](https://yibai4.gumroad.com/l/wzhtph) *(reg. `$29`; slim, bounded tool schemas, RFC 9728 + OAuth 2.1 + PKCE `S256`, `readOnlyHint`/`dry_run` guards)*.
 - **All-Access Mega-Bundle `v6.4 Master` (`438` entries, `$135` value, `67% OFF`):** [Get Bundle `v6.4 Master` on Gumroad — `$45` with code `BUNDLE45`](https://yibai4.gumroad.com/l/hrtmnw) *(reg. `$59` — Packs 01–06 + all STEM Suites)*.
 - **Done-For-You 48-Hour MCP Audit, Slimming & OAuth 2.1 Sprint (`$149`):** [Book the 48h Sprint on Gumroad](https://yibai4.gumroad.com/l/tzjabr) — we benchmark your endpoint, cut schema token bloat, eliminate cold-start latency spikes, and ship RFC 9728 + OAuth 2.1 hardening in 48 hours.
@@ -235,7 +243,7 @@ Test real Streamable HTTP MCP workflows and inspect findings from our historical
 
 | Resource | Link |
 | :--- | :--- |
-| **Live 5-Tab MCP Playground** (`actionbridge-mcp-00069-mmz`, `22` tools / `44` presets + 1-click Markdown Audit Report) | [actionbridge-mcp-hf3mflzhvq-de.a.run.app/playground](https://actionbridge-mcp-hf3mflzhvq-de.a.run.app/playground) |
+| **Live 5-Tab MCP Playground** (`actionbridge-mcp-00074-v8b`, `22` tools / `44` presets + 1-click Markdown Audit Report) | [actionbridge-mcp-hf3mflzhvq-de.a.run.app/playground](https://actionbridge-mcp-hf3mflzhvq-de.a.run.app/playground) |
 | **Dogfood Token-Budget Audit** (`5,883 tok / 95/100 PASS`, `BURIED_NORMATIVE_CONSTRAINT`) | [Run live audit preset](https://actionbridge-mcp-hf3mflzhvq-de.a.run.app/playground?tool=audit_mcp_token_budget&preset=dogfood) |
 | **Companion Probe (`57e4675`)** (`HTTPS_DOWNGRADE_REDIRECT`, `BROWSER_ORIGIN_BLOCKED`, `SSRF_METADATA_TARGET`) | [`yibai2175-ai/mcp-rfc9728-probe`](https://github.com/yibai2175-ai/mcp-rfc9728-probe) |
 | **Glama MCP Connector** | [glama.ai/mcp/connectors/io.github.yibai2175-ai/actionbridge-mcp](https://glama.ai/mcp/connectors/io.github.yibai2175-ai/actionbridge-mcp) |

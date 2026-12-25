@@ -50,6 +50,7 @@ Options:
   --min-rps <n>             Fail if tools/call throughput is below this value
   --require-cors            Fail if CORS preflight verification fails
   --require-rfc9728         Fail if 401 WWW-Authenticate lacks RFC 9728 resource_metadata
+  --allow-private           Allow private/IMDS/CGNAT/ULA/link-local targets (never allows non-http(s) or @)
   --strict                  Fail on any finding (including low notes)
   --self-test               Run offline self-test suite against local mock servers
   -v, --version             Print version and exit
@@ -129,6 +130,10 @@ function parseArgs(argv) {
     }
     if (token === '--require-rfc9728') {
       opts.requireRfc9728 = true;
+      continue;
+    }
+    if (token === '--allow-private') {
+      opts.allowPrivate = true;
       continue;
     }
     if (token === '--strict') {

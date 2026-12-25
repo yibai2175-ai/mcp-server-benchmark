@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
+import https from 'node:https';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
@@ -9,6 +10,7 @@ import { fileURLToPath } from 'node:url';
 import {
   VERSION,
   benchmarkMcpServer,
+  classifyBlockedSsrfHost,
   computePercentile,
   computeSlaScore,
   createMockMcpServer,
@@ -25,6 +27,7 @@ import {
   runSelfTest,
   selectReadOnlyTool,
   summarizeLatencies,
+  validateBenchmarkTargetUrl,
 } from '../src/index.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -782,4 +785,288 @@ test('benchmarkMcpServer exposes additive advisories without altering SLA score 
     srv.closeAllConnections?.();
     await new Promise((resolve) => srv.close(resolve));
   }
+});
+
+test('classifyBlockedSsrfHost blocks IMDS 169.254/16 and non-canonical IPv4 encodings', () => {
+  assert.equal(classifyBlockedSsrfHost('169.254.169.254'), 'imds-link-local');
+  assert.equal(classifyBlockedSsrfHost('http://169.254.169.254/latest/meta-data/'), 'imds-link-local');
+  assert.equal(classifyBlockedSsrfHost('http://169.254.0.1./mcp'), 'imds-link-local');
+  assert.equal(classifyBlockedSsrfHost('http://0xa9fea9fe/mcp'), 'imds-link-local');
+  assert.equal(classifyBlockedSsrfHost('http://2852039166/mcp'), 'imds-link-local');
+  assert.equal(classifyBlockedSsrfHost('http://0251.0376.0251.0376/mcp'), 'imds-link-local');
+});
+
+test('classifyBlockedSsrfHost blocks cloud metadata hostnames and subdomains', () => {
+  assert.equal(classifyBlockedSsrfHost('metadata.google.internal'), 'cloud-metadata-host');
+  assert.equal(classifyBlockedSsrfHost('http://foo.metadata.google.internal/computeMetadata/v1/'), 'cloud-metadata-host');
+  assert.equal(classifyBlockedSsrfHost('metadata.goog'), 'cloud-metadata-host');
+  assert.equal(classifyBlockedSsrfHost('instance-data'), 'cloud-metadata-host');
+  assert.equal(classifyBlockedSsrfHost('instance-data.ec2.internal'), 'cloud-metadata-host');
+  assert.equal(classifyBlockedSsrfHost('sub.instance-data.'), 'cloud-metadata-host');
+});
+
+test('classifyBlockedSsrfHost blocks RFC 1918 private ranges', () => {
+  assert.equal(classifyBlockedSsrfHost('10.0.0.1'), 'rfc1918-private');
+  assert.equal(classifyBlockedSsrfHost('http://10.1/mcp'), 'rfc1918-private');
+  assert.equal(classifyBlockedSsrfHost('172.16.0.1'), 'rfc1918-private');
+  assert.equal(classifyBlockedSsrfHost('172.31.255.254'), 'rfc1918-private');
+  assert.equal(classifyBlockedSsrfHost('192.168.1.10'), 'rfc1918-private');
+  assert.equal(classifyBlockedSsrfHost('172.15.255.254'), null);
+  assert.equal(classifyBlockedSsrfHost('172.32.0.1'), null);
+});
+
+test('classifyBlockedSsrfHost blocks CGNAT 100.64/10 while sparing adjacent public IPs', () => {
+  assert.equal(classifyBlockedSsrfHost('100.64.0.1'), 'cgnat-rfc6598');
+  assert.equal(classifyBlockedSsrfHost('100.127.255.254'), 'cgnat-rfc6598');
+  assert.equal(classifyBlockedSsrfHost('100.63.255.254'), null);
+  assert.equal(classifyBlockedSsrfHost('100.128.0.1'), null);
+});
+
+test('classifyBlockedSsrfHost blocks dotted and hex IPv4-mapped IPv6 private/IMDS/loopback', () => {
+  assert.equal(classifyBlockedSsrfHost('[::ffff:169.254.169.254]'), 'ipv4-mapped-ipv6:imds-link-local');
+  assert.equal(classifyBlockedSsrfHost('http://[::ffff:a9fe:a9fe]/mcp'), 'ipv4-mapped-ipv6:imds-link-local');
+  assert.equal(classifyBlockedSsrfHost('[::ffff:10.0.0.1]'), 'ipv4-mapped-ipv6:rfc1918-private');
+  assert.equal(classifyBlockedSsrfHost('[::ffff:127.0.0.1]'), 'ipv4-mapped-ipv6:loopback-bypass');
+  assert.equal(classifyBlockedSsrfHost('[::ffff:100.64.0.1]'), 'ipv4-mapped-ipv6:cgnat-rfc6598');
+  assert.equal(classifyBlockedSsrfHost('[::ffff:1.1.1.1]'), null);
+});
+
+test('classifyBlockedSsrfHost blocks NAT64 64:ff9b::/96 private/IMDS/loopback while sparing public', () => {
+  assert.equal(classifyBlockedSsrfHost('[64:ff9b::169.254.169.254]'), 'nat64-rfc6052:imds-link-local');
+  assert.equal(classifyBlockedSsrfHost('http://[64:ff9b::a9fe:a9fe]/mcp'), 'nat64-rfc6052:imds-link-local');
+  assert.equal(classifyBlockedSsrfHost('[64:ff9b::10.0.0.1]'), 'nat64-rfc6052:rfc1918-private');
+  assert.equal(classifyBlockedSsrfHost('[64:ff9b::127.0.0.1]'), 'nat64-rfc6052:loopback-bypass');
+  assert.equal(classifyBlockedSsrfHost('[64:ff9b::101:101]'), null);
+});
+
+test('classifyBlockedSsrfHost blocks IPv6 ULA fc00::/7 and link-local fe80::/10 with zone IDs', () => {
+  assert.equal(classifyBlockedSsrfHost('[fc00::1]'), 'ipv6-ula');
+  assert.equal(classifyBlockedSsrfHost('[fd12:3456:789a::1]'), 'ipv6-ula');
+  assert.equal(classifyBlockedSsrfHost('[fe80::1]'), 'ipv6-link-local');
+  assert.equal(classifyBlockedSsrfHost('fe80::1%eth0'), 'ipv6-link-local');
+  assert.equal(classifyBlockedSsrfHost('http://[fe80::1%eth0]:8080/mcp'), 'ipv6-link-local');
+  assert.equal(classifyBlockedSsrfHost('http://[fe80::1%25eth0]:8080/mcp'), 'ipv6-link-local');
+});
+
+test('classifyBlockedSsrfHost blocks unspecified addresses and spares dev loopback and public hosts', () => {
+  assert.equal(classifyBlockedSsrfHost('0.0.0.0'), 'unspecified-ipv4');
+  assert.equal(classifyBlockedSsrfHost('http://0.0.0.0:3000/mcp'), 'unspecified-ipv4');
+  assert.equal(classifyBlockedSsrfHost('[::]'), 'unspecified-ipv6');
+  assert.equal(classifyBlockedSsrfHost('http://localhost:3000/mcp'), null);
+  assert.equal(classifyBlockedSsrfHost('http://dev.localhost:3000/mcp'), null);
+  assert.equal(classifyBlockedSsrfHost('http://127.0.0.1:3000/mcp'), null);
+  assert.equal(classifyBlockedSsrfHost('http://[::1]:3000/mcp'), null);
+  assert.equal(classifyBlockedSsrfHost('https://mcp.example.com/mcp'), null);
+});
+
+test('validateBenchmarkTargetUrl always rejects non-http(s) schemes even with allowPrivate: true', () => {
+  for (const bad of [
+    'file:///etc/passwd',
+    'ftp://example.com/mcp',
+    'gopher://127.0.0.1:6379/',
+    'javascript:alert(1)',
+    'data:text/plain,hello',
+  ]) {
+    assert.throws(() => validateBenchmarkTargetUrl(bad), /Blocked unsafe URL scheme/);
+    assert.throws(() => validateBenchmarkTargetUrl(bad, { allowPrivate: true }), /Blocked unsafe URL scheme/);
+  }
+});
+
+test('validateBenchmarkTargetUrl always rejects credentialed @ URLs even with allowPrivate: true', () => {
+  for (const bad of [
+    'https://user:pass@example.com/mcp',
+    'http://admin@127.0.0.1:3000/mcp',
+    'http://127.0.0.1\\@169.254.169.254/mcp',
+    'https://:secret@mcp.example.com/mcp',
+  ]) {
+    assert.throws(() => validateBenchmarkTargetUrl(bad), /Blocked credentialed URL/);
+    assert.throws(() => validateBenchmarkTargetUrl(bad, { allowPrivate: true }), /Blocked credentialed URL/);
+  }
+  const ok = validateBenchmarkTargetUrl('https://mcp.example.com/mcp?contact=user@example.com');
+  assert.equal(ok.hostname, 'mcp.example.com');
+});
+
+test('benchmarkMcpServer blocks SSRF targets before sending any HTTP request (fetchCount === 0)', async () => {
+  const blockedUrls = [
+    'http://169.254.169.254/latest/meta-data/',
+    'http://metadata.google.internal/computeMetadata/v1/',
+    'http://10.0.0.1:3000/mcp',
+    'http://172.16.0.1:3000/mcp',
+    'http://192.168.1.50:3000/mcp',
+    'http://100.64.0.1:3000/mcp',
+    'http://[::ffff:169.254.169.254]/mcp',
+    'http://[::ffff:a9fe:a9fe]/mcp',
+    'http://[64:ff9b::169.254.169.254]/mcp',
+    'http://[64:ff9b::127.0.0.1]/mcp',
+    'http://[fc00::1]:3000/mcp',
+    'http://[fe80::1%eth0]:3000/mcp',
+    'http://[fe80::1%25eth0]:3000/mcp',
+    'http://0.0.0.0:3000/mcp',
+    'http://[::]:3000/mcp',
+  ];
+
+  let fetchCount = 0;
+  const origHttpReq = http.request;
+  const origHttpsReq = https.request;
+  http.request = (...args) => {
+    fetchCount += 1;
+    return origHttpReq.apply(http, args);
+  };
+  https.request = (...args) => {
+    fetchCount += 1;
+    return origHttpsReq.apply(https, args);
+  };
+  try {
+    for (const url of blockedUrls) {
+      await assert.rejects(() => benchmarkMcpServer({ url, coldRuns: 1, warmRuns: 1, callRuns: 0 }), /Blocked SSRF egress target/);
+    }
+    assert.equal(fetchCount, 0);
+  } finally {
+    http.request = origHttpReq;
+    https.request = origHttpsReq;
+  }
+});
+
+test('benchmarkMcpServer blocks non-http(s) and credentialed URLs with fetchCount === 0', async () => {
+  let fetchCount = 0;
+  const origHttpReq = http.request;
+  const origHttpsReq = https.request;
+  http.request = (...args) => {
+    fetchCount += 1;
+    return origHttpReq.apply(http, args);
+  };
+  https.request = (...args) => {
+    fetchCount += 1;
+    return origHttpsReq.apply(https, args);
+  };
+  try {
+    await assert.rejects(() => benchmarkMcpServer({ url: 'file:///etc/passwd', allowPrivate: true }), /Blocked unsafe URL scheme/);
+    await assert.rejects(() => benchmarkMcpServer({ url: 'https://user:pass@example.com/mcp', allowPrivate: true }), /Blocked credentialed URL/);
+    assert.equal(fetchCount, 0);
+  } finally {
+    http.request = origHttpReq;
+    https.request = origHttpsReq;
+  }
+});
+
+test('benchmarkMcpServer blocks redirects pointing to IMDS without issuing follow-up request', async () => {
+  const srv = http.createServer((req, res) => {
+    res.writeHead(302, { Location: 'http://169.254.169.254/latest/meta-data/' });
+    res.end();
+  });
+  await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve));
+  const port = srv.address().port;
+
+  let blockedAttemptCount = 0;
+  const origHttpReq = http.request;
+  http.request = (url, ...rest) => {
+    const host = url instanceof URL ? url.hostname : String(url);
+    if (host.includes('169.254.169.254')) {
+      blockedAttemptCount += 1;
+      throw new Error('Should never dial IMDS');
+    }
+    return origHttpReq.call(http, url, ...rest);
+  };
+  try {
+    await assert.rejects(
+      () => benchmarkMcpServer({ url: `http://127.0.0.1:${port}/mcp`, coldRuns: 1, warmRuns: 1, callRuns: 0 }),
+      /Blocked SSRF egress target/
+    );
+    assert.equal(blockedAttemptCount, 0);
+  } finally {
+    http.request = origHttpReq;
+    srv.closeAllConnections?.();
+    await new Promise((resolve) => srv.close(resolve));
+  }
+});
+
+test('benchmarkMcpServer blocks RFC 9728 resource_metadata pointing to IMDS without dialing it', async () => {
+  const srv = http.createServer((req, res) => {
+    if (req.method === 'OPTIONS') {
+      res.writeHead(204, {
+        'Access-Control-Allow-Origin': '*',
+        'Access-Control-Allow-Methods': 'POST, OPTIONS',
+        'Access-Control-Allow-Headers': 'content-type, authorization, mcp-session-id',
+      });
+      res.end();
+      return;
+    }
+    res.writeHead(401, {
+      'Content-Type': 'application/json',
+      'WWW-Authenticate': 'Bearer resource_metadata="http://169.254.169.254/latest/meta-data/"',
+    });
+    res.end(JSON.stringify({ error: 'unauthorized' }));
+  });
+  await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve));
+  const port = srv.address().port;
+
+  let blockedAttemptCount = 0;
+  const origHttpReq = http.request;
+  http.request = (url, ...rest) => {
+    const host = url instanceof URL ? url.hostname : String(url);
+    if (host.includes('169.254.169.254')) {
+      blockedAttemptCount += 1;
+      throw new Error('Should never dial IMDS metadata');
+    }
+    return origHttpReq.call(http, url, ...rest);
+  };
+  try {
+    const report = await benchmarkMcpServer({
+      url: `http://127.0.0.1:${port}/mcp`,
+      coldRuns: 1,
+      warmRuns: 1,
+      callRuns: 0,
+    });
+    assert.equal(report.rfc9728.metadataStatus, 0);
+    assert.equal(blockedAttemptCount, 0);
+  } finally {
+    http.request = origHttpReq;
+    srv.closeAllConnections?.();
+    await new Promise((resolve) => srv.close(resolve));
+  }
+});
+
+test('benchmarkMcpServer allows private IP when allowPrivate: true is explicitly passed', async () => {
+  const validated = validateBenchmarkTargetUrl('http://10.0.0.1:3000/mcp', { allowPrivate: true });
+  assert.equal(validated.hostname, '10.0.0.1');
+
+  let reachedTransport = 0;
+  const origHttpReq = http.request;
+  http.request = (url, opts, cb) => {
+    reachedTransport += 1;
+    const req = new http.ClientRequest({ ...opts, hostname: '127.0.0.1', port: 1 });
+    process.nextTick(() => req.destroy(new Error('SENTINEL_TRANSPORT_REACHED')));
+    return req;
+  };
+  try {
+    await assert.rejects(
+      () => benchmarkMcpServer({ url: 'http://10.0.0.1:3000/mcp', allowPrivate: true, coldRuns: 1, warmRuns: 1, callRuns: 0 }),
+      /SENTINEL_TRANSPORT_REACHED/
+    );
+    assert.equal(reachedTransport, 1);
+  } finally {
+    http.request = origHttpReq;
+  }
+});
+
+test('CLI blocks SSRF targets by default (exit 2) and supports --allow-private opt-in', () => {
+  const help = runCli(['--help']);
+  assert.equal(help.status, 0);
+  assert.match(help.stdout, /--allow-private/);
+
+  const blocked = runCli(['http://169.254.169.254/latest/meta-data/']);
+  assert.equal(blocked.status, 2);
+  assert.match(blocked.stderr, /Blocked SSRF egress target/);
+
+  const badScheme = runCli(['file:///etc/passwd', '--allow-private']);
+  assert.equal(badScheme.status, 2);
+  assert.match(badScheme.stderr, /Blocked unsafe URL scheme/);
+
+  const credUrl = runCli(['https://user:pass@127.0.0.1/mcp', '--allow-private']);
+  assert.equal(credUrl.status, 2);
+  assert.match(credUrl.stderr, /Blocked credentialed URL/);
+
+  const optIn = runCli(['http://10.0.0.1:1/mcp', '--allow-private', '--cold-runs', '1', '--warm-runs', '1', '--call-runs', '0', '--timeout-ms', '500']);
+  assert.equal(optIn.status, 2);
+  assert.doesNotMatch(optIn.stderr, /Blocked SSRF egress target/);
 });

@@ -18,6 +18,7 @@ export const DEFAULTS = Object.freeze({
   origin: 'https://example.com',
   protocolVersion: PROTOCOL_VERSION,
   autoSelectReadonly: true,
+  allowPrivate: false,
 });
 
 export const MOCK_PROFILES = Object.freeze([
@@ -212,6 +213,291 @@ function parseHeaderList(raw) {
     .filter(Boolean);
 }
 
+const CLOUD_METADATA_HOSTS = new Set([
+  'metadata.google.internal',
+  'metadata.goog',
+  'instance-data',
+  'instance-data.ec2.internal',
+]);
+
+function parseDottedIpv4(value) {
+  const m = value.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (!m) return null;
+  const octets = [Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4])];
+  if (octets.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return null;
+  return octets;
+}
+
+function parseIpv6Hextets(value) {
+  const noZone = value.split('%')[0];
+  if (!noZone || !noZone.includes(':')) return null;
+
+  const doubleColonParts = noZone.split('::');
+  if (doubleColonParts.length > 2) return null;
+
+  const parseSide = (side, allowIpv4Tail) => {
+    if (!side) return [];
+    const tokens = side.split(':');
+    const out = [];
+    for (let i = 0; i < tokens.length; i += 1) {
+      const tok = tokens[i];
+      if (!tok) return null;
+      if (tok.includes('.')) {
+        if (!allowIpv4Tail || i !== tokens.length - 1) return null;
+        const v4 = parseDottedIpv4(tok);
+        if (!v4) return null;
+        out.push((v4[0] << 8) | v4[1], (v4[2] << 8) | v4[3]);
+      } else {
+        if (!/^[0-9a-f]{1,4}$/i.test(tok)) return null;
+        out.push(parseInt(tok, 16));
+      }
+    }
+    return out;
+  };
+
+  if (doubleColonParts.length === 2) {
+    const left = parseSide(doubleColonParts[0], false);
+    const right = parseSide(doubleColonParts[1], true);
+    if (!left || !right) return null;
+    const missing = 8 - (left.length + right.length);
+    if (missing < 1) return null;
+    return [...left, ...new Array(missing).fill(0), ...right];
+  }
+
+  const all = parseSide(doubleColonParts[0], true);
+  if (!all || all.length !== 8) return null;
+  return all;
+}
+
+function classifyBlockedIpv4Octets(octets, { blockLoopback = false } = {}) {
+  const [a, b] = octets;
+  if (a === 0) return 'unspecified-ipv4';
+  if (blockLoopback && a === 127) return 'loopback-bypass';
+  if (a === 10) return 'rfc1918-private';
+  if (a === 172 && b >= 16 && b <= 31) return 'rfc1918-private';
+  if (a === 192 && b === 168) return 'rfc1918-private';
+  if (a === 169 && b === 254) return 'imds-link-local';
+  if (a === 100 && b >= 64 && b <= 127) return 'cgnat-rfc6598';
+  return null;
+}
+
+function extractRawAuthority(urlStr) {
+  if (typeof urlStr !== 'string') return null;
+  const m = urlStr.trim().match(/^([a-z][a-z0-9+.-]*):\/\/([^/?#]*)/i);
+  if (!m) return null;
+  const scheme = m[1].toLowerCase();
+  const authority = m[2];
+  const hasAt = authority.includes('@');
+  const hostPort = hasAt ? authority.slice(authority.lastIndexOf('@') + 1) : authority;
+  let host;
+  if (hostPort.startsWith('[')) {
+    const endBracket = hostPort.indexOf(']');
+    host = endBracket !== -1 ? hostPort.slice(1, endBracket) : hostPort.slice(1);
+  } else {
+    host = hostPort.replace(/:\d+$/, '');
+  }
+  return { scheme, authority, hasAt, host };
+}
+
+function normalizeSsrfHostInput(hostOrUrl) {
+  if (typeof hostOrUrl !== 'string') return '';
+  let raw = hostOrUrl.trim();
+  if (!raw) return '';
+
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(raw)) {
+    try {
+      raw = new URL(raw).hostname;
+    } catch {
+      const auth = extractRawAuthority(raw);
+      raw = auth ? auth.host : '';
+    }
+    if (!raw) return '';
+  } else if (!raw.startsWith('[') && /^[^:]+:\d+$/.test(raw)) {
+    raw = raw.slice(0, raw.lastIndexOf(':'));
+  }
+
+  if (raw.startsWith('[') && raw.endsWith(']')) {
+    raw = raw.slice(1, -1);
+  }
+  raw = raw.replace(/\.+$/, '').toLowerCase();
+
+  // Keep IPv6 literals intact (URL() rejects zone IDs like fe80::1%eth0 / %25eth0).
+  if (raw.includes(':')) {
+    return raw;
+  }
+
+  // Normalize non-canonical IPv4 forms (decimal, hex, octal/leading-zero, shorthand like 10.1) via WHATWG URL.
+  const isCanonicalIpv4 = /^(?:0|[1-9]\d{0,2})(?:\.(?:0|[1-9]\d{0,2})){3}$/.test(raw);
+  if (!isCanonicalIpv4) {
+    try {
+      const normalized = new URL(`http://${raw}/`).hostname.toLowerCase().replace(/\.+$/, '');
+      if (normalized) return normalized;
+    } catch {
+      // Keep raw value for explicit cloud metadata name checks.
+    }
+  }
+
+  return raw;
+}
+
+/**
+ * Classify a hostname or URL as a blocked non-loopback SSRF target.
+ *
+ * Returns a canonical reason string when blocked, or null when allowed.
+ * Explicitly spares dev loopback (localhost, *.localhost, 127.0.0.1, [::1])
+ * and public hosts (e.g. mcp.example.com, 100.63.255.254, [64:ff9b::101:101]).
+ *
+ * @param {string} hostOrUrl
+ * @returns {string | null}
+ */
+export function classifyBlockedSsrfHost(hostOrUrl) {
+  const host = normalizeSsrfHostInput(hostOrUrl);
+  if (!host) return null;
+
+  // Explicit dev loopback allowlist
+  if (host === 'localhost' || host.endsWith('.localhost') || host === '127.0.0.1') {
+    return null;
+  }
+
+  // Cloud metadata hostnames
+  if (
+    CLOUD_METADATA_HOSTS.has(host) ||
+    host.endsWith('.metadata.google.internal') ||
+    host.endsWith('.metadata.goog') ||
+    host.endsWith('.instance-data')
+  ) {
+    return 'cloud-metadata-host';
+  }
+
+  // IPv4 literal checks
+  const v4 = parseDottedIpv4(host);
+  if (v4) {
+    return classifyBlockedIpv4Octets(v4, { blockLoopback: false });
+  }
+
+  // IPv6 literal checks (handles both Node 22 hex and dotted forms, plus zone IDs)
+  const h = parseIpv6Hextets(host);
+  if (h) {
+    const isAllZero = h.every((part) => part === 0);
+    if (isAllZero) return 'unspecified-ipv6';
+
+    const isLoopbackV6 =
+      h[0] === 0 && h[1] === 0 && h[2] === 0 && h[3] === 0 &&
+      h[4] === 0 && h[5] === 0 && h[6] === 0 && h[7] === 1;
+    if (isLoopbackV6) return null;
+
+    // IPv4-mapped IPv6 ::ffff:0:0/96
+    const isIpv4Mapped =
+      h[0] === 0 && h[1] === 0 && h[2] === 0 && h[3] === 0 &&
+      h[4] === 0 && h[5] === 0xffff;
+    if (isIpv4Mapped) {
+      const embedded = [(h[6] >> 8) & 0xff, h[6] & 0xff, (h[7] >> 8) & 0xff, h[7] & 0xff];
+      const reason = classifyBlockedIpv4Octets(embedded, { blockLoopback: true });
+      return reason ? `ipv4-mapped-ipv6:${reason}` : null;
+    }
+
+    // RFC 6052 well-known NAT64 prefix 64:ff9b::/96
+    const isNat64 =
+      h[0] === 0x0064 && h[1] === 0xff9b && h[2] === 0 &&
+      h[3] === 0 && h[4] === 0 && h[5] === 0;
+    if (isNat64) {
+      const embedded = [(h[6] >> 8) & 0xff, h[6] & 0xff, (h[7] >> 8) & 0xff, h[7] & 0xff];
+      const reason = classifyBlockedIpv4Octets(embedded, { blockLoopback: true });
+      return reason ? `nat64-rfc6052:${reason}` : null;
+    }
+
+    // IPv6 Unique Local Address fc00::/7
+    if ((h[0] & 0xfe00) === 0xfc00) return 'ipv6-ula';
+
+    // IPv6 Link-Local fe80::/10
+    if ((h[0] & 0xffc0) === 0xfe80) return 'ipv6-link-local';
+  }
+
+  return null;
+}
+
+/**
+ * Validate an outbound benchmark target URL before sending any HTTP request.
+ * Always rejects non-http(s) schemes, malformed URLs, and credentialed (@) URLs,
+ * even when allowPrivate is true. When allowPrivate is false (default), blocks
+ * IMDS/cloud-metadata, RFC 1918, CGNAT 100.64/10, unspecified 0.0.0.0/[::],
+ * IPv6 ULA fc00::/7, IPv6 link-local fe80::/10 (+ zone IDs), and private/loopback
+ * IPv4-mapped IPv6 or NAT64 addresses while sparing dev loopback and public hosts.
+ *
+ * @param {string} rawUrl
+ * @param {{ allowPrivate?: boolean }} [options]
+ * @returns {URL}
+ */
+export function validateBenchmarkTargetUrl(rawUrl, { allowPrivate = false } = {}) {
+  const trimmed = typeof rawUrl === 'string' ? rawUrl.trim() : '';
+  if (!trimmed) {
+    throw new Error('Target MCP URL is required.');
+  }
+
+  const authorityInfo = extractRawAuthority(trimmed);
+  if (!authorityInfo) {
+    const schemeMatch = trimmed.match(/^([a-z][a-z0-9+.-]*):/i);
+    if (schemeMatch) {
+      const scheme = schemeMatch[1].toLowerCase();
+      if (scheme !== 'http' && scheme !== 'https') {
+        throw new Error(`Blocked unsafe URL scheme (${scheme}:): only http: and https: are allowed.`);
+      }
+    }
+    throw new Error(`Invalid URL: ${trimmed}`);
+  }
+
+  if (authorityInfo.scheme !== 'http' && authorityInfo.scheme !== 'https') {
+    throw new Error(
+      `Blocked unsafe URL scheme (${authorityInfo.scheme}:): only http: and https: are allowed.`
+    );
+  }
+
+  if (authorityInfo.hasAt) {
+    throw new Error('Blocked credentialed URL containing userinfo (@): remove credentials from the target URL.');
+  }
+
+  if (!authorityInfo.host) {
+    throw new Error(`Invalid URL (missing hostname): ${trimmed}`);
+  }
+
+  // Classify raw authority before new URL() so IPv6 zone IDs (e.g. fe80::1%eth0)
+  // report a canonical SSRF reason instead of a generic URL parse error.
+  if (!allowPrivate) {
+    const rawReason = classifyBlockedSsrfHost(trimmed) || classifyBlockedSsrfHost(authorityInfo.host);
+    if (rawReason) {
+      throw new Error(
+        `Blocked SSRF egress target "${authorityInfo.host}" (${rawReason}). Pass --allow-private (or allowPrivate: true) to override.`
+      );
+    }
+  }
+
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch (err) {
+    throw new Error(`Invalid URL: ${trimmed} (${err.message})`);
+  }
+
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error(`Blocked unsafe URL scheme (${parsed.protocol}): only http: and https: are allowed.`);
+  }
+
+  if (parsed.username || parsed.password) {
+    throw new Error('Blocked credentialed URL containing userinfo (@): remove credentials from the target URL.');
+  }
+
+  if (!allowPrivate) {
+    const parsedReason = classifyBlockedSsrfHost(parsed.hostname);
+    if (parsedReason) {
+      throw new Error(
+        `Blocked SSRF egress target "${parsed.hostname}" (${parsedReason}). Pass --allow-private (or allowPrivate: true) to override.`
+      );
+    }
+  }
+
+  return parsed;
+}
+
 function sendHttpRequest({
   url,
   method = 'POST',
@@ -220,18 +506,14 @@ function sendHttpRequest({
   agent = false,
   timeoutMs = DEFAULTS.timeoutMs,
   redirectsLeft = 3,
+  allowPrivate = false,
 }) {
   return new Promise((resolve, reject) => {
     let parsed;
     try {
-      parsed = new URL(url);
+      parsed = validateBenchmarkTargetUrl(url, { allowPrivate });
     } catch (err) {
-      reject(new Error(`Invalid URL: ${url} (${err.message})`));
-      return;
-    }
-
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-      reject(new Error(`Unsupported protocol: ${parsed.protocol}. Expected http: or https:`));
+      reject(err);
       return;
     }
 
@@ -274,7 +556,14 @@ function sendHttpRequest({
           location
         ) {
           res.resume();
-          const nextUrl = new URL(location, parsed).toString();
+          let nextUrl;
+          try {
+            nextUrl = new URL(location, parsed).toString();
+          } catch (err) {
+            settled = true;
+            reject(new Error(`Invalid redirect URL: ${location} (${err.message})`));
+            return;
+          }
           settled = true;
           sendHttpRequest({
             url: nextUrl,
@@ -284,6 +573,7 @@ function sendHttpRequest({
             agent,
             timeoutMs,
             redirectsLeft: redirectsLeft - 1,
+            allowPrivate,
           }).then(resolve, reject);
           return;
         }
@@ -1253,14 +1543,9 @@ export async function createMockMcpServer(profile = 'healthy', options = {}) {
  * Run a full benchmark against a Streamable HTTP MCP server endpoint.
  */
 export async function benchmarkMcpServer(options = {}) {
+  const allowPrivate = Boolean(options.allowPrivate ?? DEFAULTS.allowPrivate);
   const url = String(options.url || '').trim();
-  if (!url) {
-    throw new Error('Target MCP URL is required.');
-  }
-  const parsedUrl = new URL(url);
-  if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
-    throw new Error(`Unsupported URL protocol: ${parsedUrl.protocol}`);
-  }
+  const parsedUrl = validateBenchmarkTargetUrl(url, { allowPrivate });
 
   const coldRuns = Math.max(1, Number(options.coldRuns ?? DEFAULTS.coldRuns));
   const warmRuns = Math.max(1, Number(options.warmRuns ?? DEFAULTS.warmRuns));
@@ -1305,7 +1590,7 @@ export async function benchmarkMcpServer(options = {}) {
         headers,
         body: buildInitializeBody(`cold-${i + 1}`, protocolVersion),
         agent: false,
-        timeoutMs,
+        timeoutMs, allowPrivate,
       });
 
       if (res.status === 401 || res.status === 403) {
@@ -1351,7 +1636,7 @@ export async function benchmarkMcpServer(options = {}) {
           headers,
           body: buildInitializeBody(`warm-${i + 1}`, protocolVersion),
           agent: keepAliveAgent,
-          timeoutMs,
+          timeoutMs, allowPrivate,
         });
 
         if (res.status === 401 || res.status === 403) {
@@ -1415,7 +1700,7 @@ export async function benchmarkMcpServer(options = {}) {
         headers,
         body: { jsonrpc: '2.0', id: 'tools-list-1', method: 'tools/list', params: {} },
         agent: keepAliveAgent,
-        timeoutMs,
+        timeoutMs, allowPrivate,
       });
       const parsed = parseSseJsonRpc(res.rawText, getHeader(res.headers, 'content-type'));
       if (res.status >= 200 && res.status < 300 && parsed.payload?.result?.tools) {
@@ -1519,7 +1804,7 @@ export async function benchmarkMcpServer(options = {}) {
                 },
               },
               agent: keepAliveAgent,
-              timeoutMs,
+              timeoutMs, allowPrivate,
             });
             const parsed = parseSseJsonRpc(res.rawText, getHeader(res.headers, 'content-type'));
             if (
@@ -1572,7 +1857,7 @@ export async function benchmarkMcpServer(options = {}) {
       headers: unauthHeaders,
       body: buildInitializeBody('unauth-probe', protocolVersion),
       agent: keepAliveAgent,
-      timeoutMs,
+      timeoutMs, allowPrivate,
     });
 
     const wwwAuthRaw = getHeader(unauthRes.headers, 'www-authenticate');
@@ -1590,7 +1875,7 @@ export async function benchmarkMcpServer(options = {}) {
           method: 'GET',
           headers: { Accept: 'application/json', 'User-Agent': `mcp-server-benchmark/${VERSION}` },
           agent: keepAliveAgent,
-          timeoutMs,
+          timeoutMs, allowPrivate,
         });
         metadataStatus = metaRes.status;
         metadataLatencyMs = round2(metaRes.latencyMs);
@@ -1635,7 +1920,7 @@ export async function benchmarkMcpServer(options = {}) {
         'User-Agent': `mcp-server-benchmark/${VERSION}`,
       },
       agent: keepAliveAgent,
-      timeoutMs,
+      timeoutMs, allowPrivate,
     });
 
     const acao = getHeader(corsRes.headers, 'access-control-allow-origin').trim();
@@ -1701,7 +1986,7 @@ export async function benchmarkMcpServer(options = {}) {
           }),
           body: buildInitializeBody('trailing-slash-advisory', protocolVersion),
           agent: keepAliveAgent,
-          timeoutMs,
+          timeoutMs, allowPrivate,
           redirectsLeft: 0,
         });
         trailingSlashStatus = trailingRes.status;
@@ -1737,7 +2022,7 @@ export async function benchmarkMcpServer(options = {}) {
           headers: originHeaders,
           body: buildInitializeBody('origin-advisory', protocolVersion),
           agent: keepAliveAgent,
-          timeoutMs,
+          timeoutMs, allowPrivate,
           redirectsLeft: 0,
         });
         originProbeStatus = originRes.status;
