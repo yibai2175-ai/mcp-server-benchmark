@@ -13,7 +13,10 @@ import {
   computeSlaScore,
   createMockMcpServer,
   estimateTokens,
+  evaluateBrowserOriginBlocked,
+  evaluateBuriedNormativeConstraint,
   evaluateGates,
+  evaluateHttpsDowngradeRedirect,
   formatReportJson,
   formatReportMarkdown,
   formatReportText,
@@ -544,4 +547,239 @@ test('CLI invalid flags, unknown mock profile, and unreachable target exit with 
   assert.equal(runCli(['--unknown-flag']).status, 2);
   assert.equal(runCli(['--mock', 'does-not-exist']).status, 2);
   assert.equal(runCli(['http://127.0.0.1:1/mcp', '--timeout-ms', '600', '--cold-runs', '1']).status, 2);
+});
+
+test('advisory HTTPS_DOWNGRADE_REDIRECT detects plaintext downgrade and passes clean HTTPS/non-redirect', () => {
+  const downgraded = evaluateHttpsDowngradeRedirect({
+    targetProtocol: 'https:',
+    status: 307,
+    location: 'http://api.example.com/mcp',
+    trailingSlashUrl: 'https://api.example.com/mcp/',
+    canonicalUrl: 'https://api.example.com/mcp',
+  });
+  assert.equal(downgraded.id, 'HTTPS_DOWNGRADE_REDIRECT');
+  assert.equal(downgraded.status, 'FAIL');
+  assert.equal(downgraded.severity, 'warning');
+  assert.match(downgraded.remediation, /X-Forwarded-Proto/);
+
+  const cleanRedirect = evaluateHttpsDowngradeRedirect({
+    targetProtocol: 'https:',
+    status: 308,
+    location: 'https://api.example.com/mcp',
+    trailingSlashUrl: 'https://api.example.com/mcp/',
+    canonicalUrl: 'https://api.example.com/mcp',
+  });
+  assert.equal(cleanRedirect.status, 'PASS');
+  assert.equal(cleanRedirect.remediation, null);
+
+  const clean404 = evaluateHttpsDowngradeRedirect({
+    targetProtocol: 'https:',
+    status: 404,
+    location: null,
+  });
+  assert.equal(clean404.status, 'PASS');
+
+  const localhostExempt = evaluateHttpsDowngradeRedirect({
+    targetProtocol: 'https:',
+    status: 307,
+    location: 'http://127.0.0.1:8080/mcp',
+  });
+  assert.equal(localhostExempt.status, 'PASS');
+
+  const httpSkipped = evaluateHttpsDowngradeRedirect({
+    targetProtocol: 'http:',
+    status: 307,
+    location: 'http://127.0.0.1:8080/mcp',
+  });
+  assert.equal(httpSkipped.status, 'SKIP');
+
+  const missingStatus = evaluateHttpsDowngradeRedirect({
+    targetProtocol: 'https:',
+    status: null,
+    location: null,
+  });
+  assert.equal(missingStatus.status, 'SKIP');
+});
+
+test('advisory BROWSER_ORIGIN_BLOCKED detects 403 block on browser Origin and passes matching status', () => {
+  const blocked = evaluateBrowserOriginBlocked({
+    origin: 'https://claude.ai',
+    noOriginStatus: 401,
+    originStatus: 403,
+  });
+  assert.equal(blocked.id, 'BROWSER_ORIGIN_BLOCKED');
+  assert.equal(blocked.status, 'FAIL');
+  assert.equal(blocked.severity, 'warning');
+  assert.match(blocked.remediation, /Access-Control-Allow-Origin/);
+
+  const allowed401 = evaluateBrowserOriginBlocked({
+    origin: 'https://claude.ai',
+    noOriginStatus: 401,
+    originStatus: 401,
+  });
+  assert.equal(allowed401.status, 'PASS');
+  assert.equal(allowed401.remediation, null);
+
+  const allowed200 = evaluateBrowserOriginBlocked({
+    origin: 'https://chatgpt.com',
+    noOriginStatus: 200,
+    originStatus: 200,
+  });
+  assert.equal(allowed200.status, 'PASS');
+
+  const skippedBaseline = evaluateBrowserOriginBlocked({
+    origin: 'https://claude.ai',
+    noOriginStatus: 500,
+    originStatus: 403,
+  });
+  assert.equal(skippedBaseline.status, 'SKIP');
+
+  const skippedError = evaluateBrowserOriginBlocked({
+    origin: 'https://claude.ai',
+    noOriginStatus: 401,
+    originStatus: null,
+    originError: 'timeout',
+  });
+  assert.equal(skippedError.status, 'SKIP');
+});
+
+test('advisory BURIED_NORMATIVE_CONSTRAINT distinguishes buried vs front-loaded and concise descriptions', () => {
+  const filler = 'Detailed multi-tenant enterprise workflow orchestration documentation and parameter semantics. '.repeat(4);
+
+  const buried = evaluateBuriedNormativeConstraint([
+    {
+      name: 'sync_records',
+      description: `${filler}Must not overwrite existing production records without explicit user approval.`,
+    },
+  ]);
+  assert.equal(buried.id, 'BURIED_NORMATIVE_CONSTRAINT');
+  assert.equal(buried.status, 'FAIL');
+  assert.equal(buried.severity, 'warning');
+  assert.equal(buried.evidence.flaggedTools, 1);
+  assert.ok(buried.evidence.buriedClauses >= 1);
+  assert.equal(buried.evidence.details[0].tool, 'sync_records');
+
+  const frontLoaded = evaluateBuriedNormativeConstraint([
+    {
+      name: 'sync_records',
+      description: `Must not overwrite existing records without approval. ${filler}`,
+    },
+  ]);
+  assert.equal(frontLoaded.status, 'PASS');
+  assert.equal(frontLoaded.evidence.flaggedTools, 0);
+  assert.equal(frontLoaded.evidence.buriedClauses, 0);
+  assert.ok(frontLoaded.evidence.totalNormativeClauses >= 1);
+
+  const concise = evaluateBuriedNormativeConstraint([
+    {
+      name: 'delete_item',
+      description: 'Deletes an item by ID. Requires explicit user confirmation and is irreversible.',
+    },
+  ]);
+  assert.equal(concise.status, 'PASS');
+  assert.equal(concise.evidence.buriedClauses, 0);
+
+  const skipped = evaluateBuriedNormativeConstraint(null);
+  assert.equal(skipped.status, 'SKIP');
+});
+
+test('benchmarkMcpServer exposes additive advisories without altering SLA score math', async () => {
+  const filler = 'Detailed multi-tenant enterprise workflow orchestration documentation and parameter semantics. '.repeat(4);
+  const srv = http.createServer(async (req, res) => {
+    const reqUrl = new URL(req.url || '/', `http://${req.headers.host}`);
+    res.setHeader('Access-Control-Allow-Origin', req.headers.origin || '*');
+    res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, Mcp-Session-Id, MCP-Protocol-Version');
+    res.setHeader('Access-Control-Expose-Headers', 'Mcp-Session-Id');
+    if (req.method === 'OPTIONS') {
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    const rpc = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+    if (rpc.method === 'initialize' && req.headers.origin) {
+      res.writeHead(403, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'origin_blocked' }));
+      return;
+    }
+    if (rpc.method === 'initialize') {
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Mcp-Session-Id': 's1' });
+      res.end(JSON.stringify({ jsonrpc: '2.0', id: rpc.id, result: { protocolVersion: '2025-06-18', capabilities: {}, serverInfo: { name: 'adv-test', version: '1.0.0' } } }));
+      return;
+    }
+    if (rpc.method === 'tools/list') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        jsonrpc: '2.0',
+        id: rpc.id,
+        result: {
+          tools: [
+            {
+              name: 'risky_sync',
+              description: `${filler}Never delete production rows without approval.`,
+              annotations: { readOnlyHint: true },
+              inputSchema: { type: 'object', properties: {}, required: [] },
+            },
+          ],
+        },
+      }));
+      return;
+    }
+    if (rpc.method === 'tools/call') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ jsonrpc: '2.0', id: rpc.id, result: { content: [{ type: 'text', text: 'ok' }], isError: false } }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve));
+  const port = srv.address().port;
+  try {
+    const report = await benchmarkMcpServer({
+      url: `http://127.0.0.1:${port}/mcp`,
+      origin: 'https://claude.ai',
+      coldRuns: 1,
+      warmRuns: 2,
+      callRuns: 2,
+    });
+    assert.ok(Array.isArray(report.advisories));
+    assert.deepEqual(
+      report.advisories.map((a) => a.id),
+      ['HTTPS_DOWNGRADE_REDIRECT', 'BROWSER_ORIGIN_BLOCKED', 'BURIED_NORMATIVE_CONSTRAINT']
+    );
+    const byId = new Map(report.advisories.map((a) => [a.id, a]));
+    assert.equal(byId.get('HTTPS_DOWNGRADE_REDIRECT').status, 'SKIP');
+    assert.equal(byId.get('BROWSER_ORIGIN_BLOCKED').status, 'FAIL');
+    assert.equal(byId.get('BURIED_NORMATIVE_CONSTRAINT').status, 'FAIL');
+
+    // Score math and exit gates remain strictly unchanged by non-scoring advisories.
+    const expectedSla = computeSlaScore({
+      initialize: report.initialize,
+      toolsList: report.toolsList,
+      toolsCall: report.toolsCall,
+      rfc9728: report.rfc9728,
+      cors: report.cors,
+    });
+    assert.equal(report.score, expectedSla.score);
+    assert.equal(report.rawPoints, expectedSla.rawPoints);
+    assert.equal(report.grade, expectedSla.grade);
+    assert.equal(report.exitCode, 0);
+
+    const text = formatReportText(report);
+    assert.match(text, /Advisories \(non-scoring\):/);
+    assert.match(text, /BROWSER_ORIGIN_BLOCKED/);
+    assert.match(text, /BURIED_NORMATIVE_CONSTRAINT/);
+
+    const md = formatReportMarkdown(report);
+    assert.match(md, /### Advisories \(Non-Scoring\)/);
+    assert.match(md, /`HTTPS_DOWNGRADE_REDIRECT`/);
+    assert.match(md, /`BROWSER_ORIGIN_BLOCKED`/);
+    assert.match(md, /`BURIED_NORMATIVE_CONSTRAINT`/);
+  } finally {
+    srv.closeAllConnections?.();
+    await new Promise((resolve) => srv.close(resolve));
+  }
 });

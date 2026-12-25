@@ -298,6 +298,7 @@ function sendHttpRequest({
           resolve({
             status,
             headers: res.headers,
+            location: location || null,
             rawText: rawBuffer.toString('utf8'),
             rawBytes: rawBuffer.length,
             latencyMs: elapsedMs,
@@ -698,6 +699,252 @@ export function computeSlaScore(metrics, options = {}) {
     maxPossibleWeight: 100,
     breakdown,
     findings,
+  };
+}
+
+const ADVISORY_REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+const ADVISORY_ALLOWED_NO_ORIGIN_STATUSES = new Set([200, 204, 401]);
+
+/**
+ * Exact normative/safety clause regex shared with actionbridge-mcp server.js,
+ * mcp-token-budget-guard, and mcp-schema-diff for compression-survival checks.
+ */
+export const NORMATIVE_CLAUSE_RE =
+  /\b(?:must not|mustn't|do not|don't|never|only when|requires?\s+(?:explicit\s+(?:user\s+)?|user\s+)?(?:approval|confirm(?:ation)?|consent|auth(?:orization|entication)?)|rate[- ]limit(?:ed|ing|s)?|destructive|irreversible|read[- ]only|delete[sd]?|overwrite[sd]?|forbidden|prohibited)\b/gi;
+
+/**
+ * Evaluate whether an HTTPS trailing-slash endpoint issued a plaintext http:// downgrade redirect.
+ * Parity with actionbridge-mcp server.js and mcp-rfc9728-probe lib/probe.mjs.
+ */
+export function evaluateHttpsDowngradeRedirect({
+  targetProtocol,
+  status,
+  location,
+  trailingSlashUrl,
+  canonicalUrl,
+} = {}) {
+  if (targetProtocol && targetProtocol !== 'https:') {
+    return {
+      id: 'HTTPS_DOWNGRADE_REDIRECT',
+      title: 'HTTPS-to-HTTP downgrade redirect on trailing slash',
+      status: 'SKIP',
+      severity: 'warning',
+      detail: `Skipped HTTPS downgrade check because target uses ${targetProtocol}.`,
+      remediation: null,
+      evidence: { sourceProtocol: targetProtocol, status: status ?? null, location: location || null },
+    };
+  }
+
+  if (status === null || status === undefined) {
+    return {
+      id: 'HTTPS_DOWNGRADE_REDIRECT',
+      title: 'HTTPS-to-HTTP downgrade redirect on trailing slash',
+      status: 'SKIP',
+      severity: 'warning',
+      detail: 'No trailing-slash redirect response captured for HTTPS endpoint.',
+      remediation: null,
+      evidence: { sourceProtocol: targetProtocol || null, status: null, location: location || null },
+    };
+  }
+
+  const trimmedLocation = typeof location === 'string' ? location.trim() : '';
+  const isRedirect = ADVISORY_REDIRECT_STATUSES.has(status);
+  const isHttpDowngrade =
+    isRedirect &&
+    /^http:\/\//i.test(trimmedLocation) &&
+    !/^http:\/\/(localhost|127\.0\.0\.1|\[::1\])(:|\/|$)/i.test(trimmedLocation);
+
+  if (isHttpDowngrade) {
+    const targetRef = trailingSlashUrl || 'HTTPS endpoint';
+    const canonRef = canonicalUrl || trimmedLocation.replace(/^http:\/\//i, 'https://');
+    return {
+      id: 'HTTPS_DOWNGRADE_REDIRECT',
+      title: 'HTTPS-to-HTTP downgrade redirect on trailing slash',
+      status: 'FAIL',
+      severity: 'warning',
+      detail: `${targetRef} returned HTTP ${status} redirecting to plaintext "${trimmedLocation}". Reverse proxies (Uvicorn/Render/FastAPI/Nginx/Caddy) often emit http:// redirects when forwarded proto headers are not trusted.`,
+      remediation: `Trust forwarded proxy headers and enforce HTTPS redirects: Uvicorn/Render (uvicorn --proxy-headers --forwarded-allow-ips='*'), FastAPI (redirect_slashes=False + explicit HTTP 308 to "${canonRef}"), Nginx (proxy_set_header X-Forwarded-Proto $scheme; return 308 https://$host/mcp;), or Caddy (header_up X-Forwarded-Proto {scheme}).`,
+      evidence: {
+        sourceProtocol: targetProtocol || 'https:',
+        status,
+        location: trimmedLocation,
+        trailingSlashUrl: trailingSlashUrl || null,
+      },
+    };
+  }
+
+  return {
+    id: 'HTTPS_DOWNGRADE_REDIRECT',
+    title: 'HTTPS-to-HTTP downgrade redirect on trailing slash',
+    status: targetProtocol === 'https:' ? 'PASS' : 'SKIP',
+    severity: 'warning',
+    detail: isRedirect
+      ? `HTTP ${status} redirect does not downgrade to plaintext http:// (Location: "${trimmedLocation || 'none'}").`
+      : `No HTTPS-to-HTTP downgrade redirect detected (HTTP ${status}).`,
+    remediation: null,
+    evidence: {
+      sourceProtocol: targetProtocol || null,
+      status,
+      location: trimmedLocation || null,
+    },
+  };
+}
+
+/**
+ * Evaluate whether a server allows requests with no Origin header (200/204/401)
+ * but blocks browser MCP client Origin requests with HTTP 403.
+ * Parity with actionbridge-mcp server.js and mcp-rfc9728-probe lib/probe.mjs.
+ */
+export function evaluateBrowserOriginBlocked({
+  origin,
+  noOriginStatus,
+  originStatus,
+  originError = null,
+} = {}) {
+  const effectiveOrigin = origin || DEFAULTS.origin;
+  if (!ADVISORY_ALLOWED_NO_ORIGIN_STATUSES.has(noOriginStatus)) {
+    return {
+      id: 'BROWSER_ORIGIN_BLOCKED',
+      title: 'Browser Origin rejected with HTTP 403',
+      status: 'SKIP',
+      severity: 'warning',
+      detail: `No-Origin baseline status is ${noOriginStatus ?? 'none'} (expected 200/204/401 for comparison); browser Origin check skipped.`,
+      remediation: null,
+      evidence: { origin: effectiveOrigin, noOriginStatus: noOriginStatus ?? null, originStatus: originStatus ?? null },
+    };
+  }
+
+  if (originError) {
+    return {
+      id: 'BROWSER_ORIGIN_BLOCKED',
+      title: 'Browser Origin rejected with HTTP 403',
+      status: 'SKIP',
+      severity: 'warning',
+      detail: `Origin probe with Origin: ${effectiveOrigin} failed: ${originError}`,
+      remediation: null,
+      evidence: { origin: effectiveOrigin, noOriginStatus, originStatus: null },
+    };
+  }
+
+  if (originStatus === null || originStatus === undefined) {
+    return {
+      id: 'BROWSER_ORIGIN_BLOCKED',
+      title: 'Browser Origin rejected with HTTP 403',
+      status: 'SKIP',
+      severity: 'warning',
+      detail: `No browser-Origin response status captured (no-Origin baseline: HTTP ${noOriginStatus}).`,
+      remediation: null,
+      evidence: { origin: effectiveOrigin, noOriginStatus, originStatus: null },
+    };
+  }
+
+  if (originStatus === 403) {
+    return {
+      id: 'BROWSER_ORIGIN_BLOCKED',
+      title: 'Browser Origin rejected with HTTP 403',
+      status: 'FAIL',
+      severity: 'warning',
+      detail: `No-Origin request returned HTTP ${noOriginStatus}, while browser Origin "${effectiveOrigin}" was blocked with HTTP 403. Strict CORS/Origin allowlists can lock out web-based MCP clients.`,
+      remediation: `Allow "${effectiveOrigin}" (and "https://chatgpt.com" / "https://claude.ai" for web clients) in your CORS/Origin allowlist middleware (Access-Control-Allow-Origin, Vary: Origin) instead of returning HTTP 403.`,
+      evidence: { origin: effectiveOrigin, noOriginStatus, originStatus },
+    };
+  }
+
+  return {
+    id: 'BROWSER_ORIGIN_BLOCKED',
+    title: 'Browser Origin rejected with HTTP 403',
+    status: 'PASS',
+    severity: 'warning',
+    detail: `Browser Origin "${effectiveOrigin}" returned HTTP ${originStatus} (no-Origin baseline: HTTP ${noOriginStatus}).`,
+    remediation: null,
+    evidence: { origin: effectiveOrigin, noOriginStatus, originStatus },
+  };
+}
+
+/**
+ * Evaluate whether verbose tool descriptions (>=320 chars) bury normative/safety
+ * clauses past char 160-180 (40% of length), risking loss under context compression.
+ * Parity with actionbridge-mcp server.js, mcp-token-budget-guard, and mcp-schema-diff.
+ */
+export function evaluateBuriedNormativeConstraint(tools) {
+  if (!Array.isArray(tools)) {
+    return {
+      id: 'BURIED_NORMATIVE_CONSTRAINT',
+      title: 'Normative safety constraint buried past char 180',
+      status: 'SKIP',
+      severity: 'warning',
+      detail: 'Skipped buried-constraint scan because tools/list was not evaluated.',
+      remediation: null,
+      evidence: { flaggedTools: 0, totalNormativeClauses: 0, buriedClauses: 0, details: [] },
+    };
+  }
+
+  let totalNormativeClauses = 0;
+  let buriedClauses = 0;
+  const details = [];
+
+  for (const tool of tools) {
+    const name = String(tool?.name || 'unnamed_tool');
+    const desc = String(tool?.description || '');
+    const normativeMatches = [...desc.matchAll(NORMATIVE_CLAUSE_RE)];
+    if (normativeMatches.length === 0) continue;
+
+    totalNormativeClauses += normativeMatches.length;
+    if (desc.length < 320) continue;
+
+    const buryCutoff = Math.min(180, Math.max(160, Math.floor(desc.length * 0.4)));
+    const buried = normativeMatches.filter((m) => (m.index ?? 0) >= buryCutoff);
+    if (buried.length === 0) continue;
+
+    buriedClauses += buried.length;
+    const firstBuriedIdx = buried[0].index ?? buryCutoff;
+    const firstBuriedPct = Math.round((firstBuriedIdx / desc.length) * 100);
+    const clauses = [...new Set(buried.map((m) => m[0].toLowerCase()))].slice(0, 4);
+    details.push({
+      tool: name,
+      descriptionLength: desc.length,
+      buryCutoff,
+      firstBuriedIdx,
+      firstBuriedPct,
+      clauses,
+      count: buried.length,
+    });
+  }
+
+  if (details.length > 0) {
+    const summary = details
+      .slice(0, 3)
+      .map((d) => `${d.tool} (${d.clauses.join(', ')} at char ${d.firstBuriedIdx}/${d.descriptionLength})`)
+      .join('; ');
+    return {
+      id: 'BURIED_NORMATIVE_CONSTRAINT',
+      title: 'Normative safety constraint buried past char 180',
+      status: 'FAIL',
+      severity: 'warning',
+      detail: `${details.length} tool description(s) bury ${buriedClauses} normative/safety clause(s) past char 160-180, risking loss under context compression: ${summary}.`,
+      remediation: 'Move normative/safety constraint into the first sentence (<160 chars) or enforce in server-side schema/policy.',
+      evidence: {
+        flaggedTools: details.length,
+        totalNormativeClauses,
+        buriedClauses,
+        details,
+      },
+    };
+  }
+
+  return {
+    id: 'BURIED_NORMATIVE_CONSTRAINT',
+    title: 'Normative safety constraint buried past char 180',
+    status: 'PASS',
+    severity: 'warning',
+    detail: `Scanned ${tools.length} tool(s); 0 buried normative constraints detected (${totalNormativeClauses} normative clause(s) total).`,
+    remediation: null,
+    evidence: {
+      flaggedTools: 0,
+      totalNormativeClauses,
+      buriedClauses: 0,
+      details: [],
+    },
   };
 }
 
@@ -1433,6 +1680,89 @@ export async function benchmarkMcpServer(options = {}) {
       passed: corsIssues.length === 0,
     };
 
+    // 7. Additive Wave 44-51 advisory checks (non-breaking; does not alter SLA score math or exit gates)
+    const cleanPath = parsedUrl.pathname.replace(/\/+$/, '') || '/';
+    const canonicalUrl = `${parsedUrl.origin}${cleanPath}`;
+    const trailingSlashUrl = `${parsedUrl.origin}${cleanPath === '/' ? '/' : `${cleanPath}/`}`;
+    let trailingSlashStatus = null;
+    let trailingSlashLocation = null;
+
+    if (parsedUrl.protocol === 'https:') {
+      try {
+        const trailingRes = await sendHttpRequest({
+          url: trailingSlashUrl,
+          method: 'POST',
+          headers: buildBaseHeaders({
+            token,
+            extraHeaders,
+            protocolVersion,
+            sessionId: null,
+            cold: false,
+          }),
+          body: buildInitializeBody('trailing-slash-advisory', protocolVersion),
+          agent: keepAliveAgent,
+          timeoutMs,
+          redirectsLeft: 0,
+        });
+        trailingSlashStatus = trailingRes.status;
+        trailingSlashLocation = trailingRes.location || null;
+      } catch {
+        trailingSlashStatus = null;
+        trailingSlashLocation = null;
+      }
+    }
+
+    const httpsDowngradeAdvisory = evaluateHttpsDowngradeRedirect({
+      targetProtocol: parsedUrl.protocol,
+      status: trailingSlashStatus,
+      location: trailingSlashLocation,
+      trailingSlashUrl,
+      canonicalUrl,
+    });
+
+    let originProbeStatus = null;
+    let originProbeError = null;
+    if (ADVISORY_ALLOWED_NO_ORIGIN_STATUSES.has(unauthRes.status)) {
+      try {
+        const originHeaders = buildBaseHeaders({
+          token: null,
+          extraHeaders: { Origin: origin },
+          protocolVersion,
+          sessionId: null,
+          cold: false,
+        });
+        const originRes = await sendHttpRequest({
+          url,
+          method: 'POST',
+          headers: originHeaders,
+          body: buildInitializeBody('origin-advisory', protocolVersion),
+          agent: keepAliveAgent,
+          timeoutMs,
+          redirectsLeft: 0,
+        });
+        originProbeStatus = originRes.status;
+      } catch (err) {
+        originProbeError = err instanceof Error ? err.message : String(err);
+      }
+    }
+
+    const browserOriginAdvisory = evaluateBrowserOriginBlocked({
+      origin,
+      noOriginStatus: unauthRes.status,
+      originStatus: originProbeStatus,
+      originError: originProbeError,
+    });
+
+    const buriedConstraintAdvisory = evaluateBuriedNormativeConstraint(
+      toolsList.evaluated ? discoveredTools : null
+    );
+
+    const advisories = [
+      httpsDowngradeAdvisory,
+      browserOriginAdvisory,
+      buriedConstraintAdvisory,
+    ];
+
     const metrics = {
       initialize: {
         authRequired,
@@ -1477,6 +1807,7 @@ export async function benchmarkMcpServer(options = {}) {
       maxPossibleWeight: sla.maxPossibleWeight,
       breakdown: sla.breakdown,
       findings: sla.findings,
+      advisories,
       ...metrics,
     };
 
@@ -1544,6 +1875,13 @@ export function formatReportText(report) {
     lines.push('', 'Findings:');
     for (const f of report.findings) {
       lines.push(`  [${f.severity.toUpperCase()}] ${f.category}: ${f.message}`);
+    }
+  }
+
+  if (report.advisories?.length) {
+    lines.push('', 'Advisories (non-scoring):');
+    for (const adv of report.advisories) {
+      lines.push(`  [${adv.status}] ${adv.id}: ${adv.detail}`);
     }
   }
 
@@ -1627,6 +1965,13 @@ export function formatReportMarkdown(report) {
     lines.push('', '### Findings', '');
     for (const f of report.findings) {
       lines.push(`- **${f.severity.toUpperCase()}** (\`${f.category}\`): ${f.message}`);
+    }
+  }
+
+  if (report.advisories?.length) {
+    lines.push('', '### Advisories (Non-Scoring)', '', '| Status | Check ID | Detail |', '| :---: | :--- | :--- |');
+    for (const adv of report.advisories) {
+      lines.push(`| ${adv.status} | \`${adv.id}\` | ${adv.detail} |`);
     }
   }
 
@@ -1719,6 +2064,35 @@ export async function runSelfTest() {
   } finally {
     await insecure.close();
   }
+
+  // Additive Wave 44-51 advisory unit checks
+  record(
+    'advisory-https-downgrade',
+    evaluateHttpsDowngradeRedirect({
+      targetProtocol: 'https:',
+      status: 307,
+      location: 'http://api.example.com/mcp',
+    }).status === 'FAIL' &&
+      evaluateHttpsDowngradeRedirect({
+        targetProtocol: 'https:',
+        status: 308,
+        location: 'https://api.example.com/mcp',
+      }).status === 'PASS'
+  );
+  record(
+    'advisory-browser-origin',
+    evaluateBrowserOriginBlocked({ origin: 'https://claude.ai', noOriginStatus: 401, originStatus: 403 }).status === 'FAIL' &&
+      evaluateBrowserOriginBlocked({ origin: 'https://claude.ai', noOriginStatus: 401, originStatus: 401 }).status === 'PASS'
+  );
+  record(
+    'advisory-buried-constraint',
+    evaluateBuriedNormativeConstraint([
+      { name: 't', description: `${'Verbose background info. '.repeat(12)}Never overwrite records without approval.` },
+    ]).status === 'FAIL' &&
+      evaluateBuriedNormativeConstraint([
+        { name: 't', description: `Never overwrite records without approval. ${'Verbose background info. '.repeat(12)}` },
+      ]).status === 'PASS'
+  );
 
   const failed = results.filter((r) => !r.ok);
   return {

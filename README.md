@@ -31,6 +31,16 @@ Supports both `application/json` and `text/event-stream` (SSE) Streamable HTTP r
 
 When a category is safely skipped (for example, an auth-gated server benchmarked without `--token`, or a server with no safe zero-arg `readOnlyHint` tool), the SLA score normalizes transparently across the evaluated weight.
 
+### Additive Advisory Checks (Non-Scoring)
+
+Each benchmark report also includes an additive `advisories` array (and optional terminal/Markdown section) that surfaces runtime and schema pitfalls without altering the 0–100 SLA score, existing JSON fields, or exit-code gates:
+
+| Advisory ID | Parity Source | What It Detects |
+| :--- | :--- | :--- |
+| `HTTPS_DOWNGRADE_REDIRECT` | `actionbridge-mcp` / `mcp-rfc9728-probe` | HTTPS trailing-slash endpoint issuing a `301`/`302`/`303`/`307`/`308` redirect to plaintext `http://` (non-loopback) |
+| `BROWSER_ORIGIN_BLOCKED` | `actionbridge-mcp` / `mcp-rfc9728-probe` | No-Origin `POST` returns `200`/`204`/`401` while `POST` with the configured `Origin` header is rejected with HTTP `403` |
+| `BURIED_NORMATIVE_CONSTRAINT` | `actionbridge-mcp` / `mcp-token-budget-guard` / `mcp-schema-diff` | Tool description (`>=320` chars) buries normative/safety clauses past char `160–180` (`40%` of length), risking loss under context compression |
+
 ## Quick Start
 
 Requires Node.js `>=22.0.0`. Zero `npm install` dependencies.
@@ -203,8 +213,8 @@ try {
 
 ```bash
 npm run check      # Syntax check library, CLI, and test suite
-npm test           # 29 offline tests (unit, mock MCP servers, redirects, formatters, CLI)
-npm run self-test  # Built-in 11-check offline self-test
+npm test           # 33 offline tests (unit, mock MCP servers, redirects, advisories, formatters, CLI)
+npm run self-test  # Built-in 14-check offline self-test
 ```
 
 ## Production MCP Tools & Templates
