@@ -9,6 +9,7 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
   VERSION,
+  auditToolsSchema,
   benchmarkMcpServer,
   classifyBlockedSsrfHost,
   computePercentile,
@@ -1070,3 +1071,351 @@ test('CLI blocks SSRF targets by default (exit 2) and supports --allow-private o
   assert.equal(optIn.status, 2);
   assert.doesNotMatch(optIn.stderr, /Blocked SSRF egress target/);
 });
+
+test('computePercentile handles n=0, n=1, n=2, and non-finite entries', () => {
+  assert.equal(computePercentile(null, 50), 0);
+  assert.equal(computePercentile([], 95), 0);
+  assert.equal(computePercentile([Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY], 95), 0);
+  assert.equal(computePercentile([42.126], 0), 42.13);
+  assert.equal(computePercentile([42.126], 50), 42.13);
+  assert.equal(computePercentile([42.126], 99), 42.13);
+  assert.equal(computePercentile([90, 10], 0), 10);
+  assert.equal(computePercentile([90, 10], 50), 10);
+  assert.equal(computePercentile([90, 10], 51), 90);
+  assert.equal(computePercentile([90, 10], 95), 90);
+  assert.equal(computePercentile([90, 10], 100), 90);
+});
+
+test('computePercentile sorts unsorted input without mutating caller array', () => {
+  const unsorted = [50, 10, 40, 20, 30];
+  const snapshot = [...unsorted];
+  assert.equal(computePercentile(unsorted, 20), 10);
+  assert.equal(computePercentile(unsorted, 50), 30);
+  assert.equal(computePercentile(unsorted, 95), 50);
+  assert.deepEqual(unsorted, snapshot);
+});
+
+test('computePercentile clamps out-of-range and NaN percentiles deterministically', () => {
+  const vals = [30, 10, 20];
+  assert.equal(computePercentile(vals, -25), 10);
+  assert.equal(computePercentile(vals, Number.NaN), 10);
+  assert.equal(computePercentile(vals, 150), 30);
+  assert.equal(computePercentile(vals, Number.POSITIVE_INFINITY), 10);
+});
+
+test('summarizeLatencies handles n=1 and n=2 unsorted samples deterministically without mutation', () => {
+  const single = [12.345];
+  assert.deepEqual(summarizeLatencies(single), {
+    count: 1,
+    minMs: 12.35,
+    meanMs: 12.35,
+    p50Ms: 12.35,
+    p95Ms: 12.35,
+    p99Ms: 12.35,
+    maxMs: 12.35,
+  });
+
+  const pair = [50, 10];
+  assert.deepEqual(summarizeLatencies(pair), {
+    count: 2,
+    minMs: 10,
+    meanMs: 30,
+    p50Ms: 10,
+    p95Ms: 50,
+    p99Ms: 50,
+    maxMs: 50,
+  });
+  assert.deepEqual(pair, [50, 10]);
+});
+
+test('summarizeLatencies ignores Infinity, -Infinity, strings, and null entries', () => {
+  const res = summarizeLatencies([25, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, '10', null, undefined, -5, 15]);
+  assert.deepEqual(res, {
+    count: 2,
+    minMs: 15,
+    meanMs: 20,
+    p50Ms: 15,
+    p95Ms: 25,
+    p99Ms: 25,
+    maxMs: 25,
+  });
+});
+
+test('auditToolsSchema handles empty and non-array inputs deterministically', () => {
+  const expected = {
+    toolCount: 0,
+    totalSchemaChars: 0,
+    estimatedTokens: 0,
+    missingDestructiveHintCount: 0,
+    missingDestructiveHintTools: [],
+    missingReadOnlyHintCount: 0,
+    missingAnnotationsCount: 0,
+    invalidToolEntries: 0,
+  };
+  assert.deepEqual(auditToolsSchema([]), expected);
+  assert.deepEqual(auditToolsSchema(null), expected);
+  assert.deepEqual(auditToolsSchema(undefined), expected);
+});
+
+test('auditToolsSchema computes totalSchemaChars, estimatedTokens, and missing destructiveHint count', () => {
+  const tools = [
+    { name: 'alpha', description: 'Read status.', annotations: { readOnlyHint: true }, inputSchema: { type: 'object', properties: {} } },
+    { name: 'beta', description: 'Delete row.', annotations: { readOnlyHint: false, destructiveHint: true }, inputSchema: { type: 'object', properties: {} } },
+    { name: 'gamma', description: 'Update row.', annotations: { readOnlyHint: false, destructiveHint: false }, inputSchema: { type: 'object', properties: {} } },
+  ];
+  const audit = auditToolsSchema(tools);
+  const expectedChars = tools.reduce((acc, t) => acc + JSON.stringify(t).length, 0);
+  assert.equal(audit.toolCount, 3);
+  assert.equal(audit.totalSchemaChars, expectedChars);
+  assert.equal(audit.estimatedTokens, estimateTokens(JSON.stringify(tools)));
+  assert.equal(audit.missingDestructiveHintCount, 1);
+  assert.deepEqual(audit.missingDestructiveHintTools, ['alpha']);
+  assert.equal(audit.missingReadOnlyHintCount, 0);
+  assert.equal(audit.missingAnnotationsCount, 0);
+  assert.equal(audit.invalidToolEntries, 0);
+});
+
+test('auditToolsSchema sorts missingDestructiveHintTools deterministically regardless of input order', () => {
+  const toolsA = [
+    { name: 'zeta_tool', annotations: { readOnlyHint: true } },
+    { name: 'alpha_tool', annotations: { readOnlyHint: true } },
+    { name: 'mid_tool', annotations: { readOnlyHint: false, destructiveHint: false } },
+  ];
+  const toolsB = [...toolsA].reverse();
+  const auditA = auditToolsSchema(toolsA);
+  const auditB = auditToolsSchema(toolsB);
+  assert.deepEqual(auditA.missingDestructiveHintTools, ['alpha_tool', 'zeta_tool']);
+  assert.deepEqual(auditB.missingDestructiveHintTools, ['alpha_tool', 'zeta_tool']);
+  assert.equal(auditA.totalSchemaChars, auditB.totalSchemaChars);
+  assert.equal(auditA.missingDestructiveHintCount, auditB.missingDestructiveHintCount);
+});
+
+test('auditToolsSchema flags missing annotations object and non-boolean destructiveHint values', () => {
+  const audit = auditToolsSchema([
+    { name: 'no_ann', description: 'Missing annotations.' },
+    { name: 'array_ann', annotations: [] },
+    { name: 'string_hint', annotations: { destructiveHint: 'false', readOnlyHint: 'true' } },
+  ]);
+  assert.equal(audit.toolCount, 3);
+  assert.equal(audit.missingAnnotationsCount, 2);
+  assert.equal(audit.missingDestructiveHintCount, 3);
+  assert.equal(audit.missingReadOnlyHintCount, 3);
+  assert.deepEqual(audit.missingDestructiveHintTools, ['array_ann', 'no_ann', 'string_hint']);
+});
+
+test('auditToolsSchema skips invalid non-object tool entries while recording invalidToolEntries', () => {
+  const validTool = { name: 'ok_tool', annotations: { readOnlyHint: true, destructiveHint: false } };
+  const audit = auditToolsSchema([null, 'bad', 123, [], validTool]);
+  assert.equal(audit.toolCount, 5);
+  assert.equal(audit.invalidToolEntries, 4);
+  assert.equal(audit.totalSchemaChars, JSON.stringify(validTool).length);
+  assert.equal(audit.estimatedTokens, estimateTokens(JSON.stringify([validTool])));
+  assert.equal(audit.missingDestructiveHintCount, 0);
+});
+
+test('auditToolsSchema reports zero missing hints when all tools declare boolean annotations', () => {
+  const audit = auditToolsSchema([
+    { name: 'read_item', annotations: { readOnlyHint: true, destructiveHint: false } },
+    { name: 'purge_item', annotations: { readOnlyHint: false, destructiveHint: true } },
+  ]);
+  assert.equal(audit.missingDestructiveHintCount, 0);
+  assert.deepEqual(audit.missingDestructiveHintTools, []);
+  assert.equal(audit.missingReadOnlyHintCount, 0);
+  assert.equal(audit.missingAnnotationsCount, 0);
+});
+
+test('benchmarkMcpServer populates additive schemaAudit metrics without altering SLA score math', async () => {
+  const mock = await createMockMcpServer('healthy');
+  try {
+    const report = await benchmarkMcpServer({
+      url: mock.url,
+      token: mock.token,
+      coldRuns: 1,
+      warmRuns: 2,
+      callRuns: 4,
+    });
+    assert.ok(report.toolsList.totalSchemaChars > 0);
+    assert.equal(report.toolsList.estimatedTokens, report.toolsList.schemaTokens);
+    assert.equal(report.toolsList.missingDestructiveHintCount, 2);
+    assert.deepEqual(report.toolsList.schemaAudit.missingDestructiveHintTools, ['health_check', 'search_docs']);
+
+    const expectedSla = computeSlaScore({
+      initialize: report.initialize,
+      toolsList: report.toolsList,
+      toolsCall: report.toolsCall,
+      rfc9728: report.rfc9728,
+      cors: report.cors,
+    });
+    assert.equal(report.score, expectedSla.score);
+    assert.equal(report.rawPoints, expectedSla.rawPoints);
+    assert.equal(report.grade, expectedSla.grade);
+  } finally {
+    await mock.close();
+  }
+});
+
+test('benchmarkMcpServer populates zeroed schemaAudit on auth-gated 401 skip', async () => {
+  const mock = await createMockMcpServer('healthy');
+  try {
+    const report = await benchmarkMcpServer({
+      url: mock.url,
+      coldRuns: 1,
+      warmRuns: 1,
+      callRuns: 0,
+    });
+    assert.equal(report.toolsList.evaluated, false);
+    assert.equal(report.toolsList.totalSchemaChars, 0);
+    assert.equal(report.toolsList.estimatedTokens, 0);
+    assert.equal(report.toolsList.missingDestructiveHintCount, 0);
+    assert.deepEqual(report.toolsList.schemaAudit.missingDestructiveHintTools, []);
+  } finally {
+    await mock.close();
+  }
+});
+
+test('evaluateGates enforces maxSchemaTokens using estimatedTokens and falls back to schemaTokens', () => {
+  const withEstimated = {
+    score: 95,
+    findings: [],
+    initialize: { warm: { succeeded: 2, latency: { p95Ms: 10 } } },
+    toolsList: { evaluated: true, schemaTokens: 200, estimatedTokens: 350 },
+    toolsCall: { evaluated: false },
+    cors: { passed: true },
+    rfc9728: { mode: 'rfc9728-compliant' },
+  };
+  assert.equal(evaluateGates(withEstimated, { maxSchemaTokens: 400 }).exitCode, 0);
+  const failedEst = evaluateGates(withEstimated, { maxSchemaTokens: 300 });
+  assert.equal(failedEst.exitCode, 1);
+  assert.match(failedEst.gateFailures[0], /--max-schema-tokens 300/);
+
+  const legacyFallback = {
+    ...withEstimated,
+    toolsList: { evaluated: true, schemaTokens: 250 },
+  };
+  assert.equal(evaluateGates(legacyFallback, { maxSchemaTokens: 250 }).exitCode, 0);
+  assert.equal(evaluateGates(legacyFallback, { maxSchemaTokens: 249 }).exitCode, 1);
+});
+
+test('evaluateGates ignores empty string, null, undefined, and NaN optional thresholds', () => {
+  const report = {
+    score: 95,
+    findings: [],
+    initialize: { warm: { succeeded: 2, latency: { p95Ms: 50 } } },
+    toolsList: { evaluated: true, schemaTokens: 300, estimatedTokens: 300 },
+    toolsCall: { evaluated: true, throughputRps: 100 },
+    cors: { passed: true },
+    rfc9728: { mode: 'rfc9728-compliant' },
+  };
+  for (const blank of ['', null, undefined, Number.NaN]) {
+    const res = evaluateGates(report, {
+      maxP95Ms: blank,
+      maxTokensGate: blank,
+      maxSchemaTokens: blank,
+      minRps: blank,
+    });
+    assert.equal(res.exitCode, 0);
+    assert.equal(res.gateFailures.length, 0);
+  }
+});
+
+test('evaluateGates handles maxP95Ms=0 and maxSchemaTokens=0 boundary checks', () => {
+  const report = {
+    score: 95,
+    findings: [],
+    initialize: { warm: { succeeded: 2, latency: { p95Ms: 0.5 } } },
+    toolsList: { evaluated: true, schemaTokens: 1, estimatedTokens: 1 },
+    toolsCall: { evaluated: false },
+    cors: { passed: true },
+    rfc9728: { mode: 'rfc9728-compliant' },
+  };
+  const res = evaluateGates(report, { maxP95Ms: 0, maxSchemaTokens: 0 });
+  assert.equal(res.exitCode, 1);
+  assert.equal(res.gateFailures.length, 2);
+});
+
+test('evaluateGates skips maxSchemaTokens when toolsList is not evaluated', () => {
+  const report = {
+    score: 90,
+    findings: [],
+    initialize: { warm: { succeeded: 0, latency: { p95Ms: 0 } } },
+    toolsList: { evaluated: false, schemaTokens: 9999, estimatedTokens: 9999 },
+    toolsCall: { evaluated: false },
+    cors: { passed: true },
+    rfc9728: { mode: 'rfc9728-compliant' },
+  };
+  const res = evaluateGates(report, { maxSchemaTokens: 10 });
+  assert.equal(res.exitCode, 0);
+});
+
+test('formatReportJson produces byte-for-byte identical output regardless of object key insertion order', () => {
+  const reportA = {
+    verdict: 'PASS',
+    score: 100,
+    nested: { z: 1, a: 2, deep: { b: true, a: false } },
+    arr: [{ y: 2, x: 1 }, { b: 4, a: 3 }],
+  };
+  const reportB = {
+    arr: [{ x: 1, y: 2 }, { a: 3, b: 4 }],
+    nested: { deep: { a: false, b: true }, a: 2, z: 1 },
+    score: 100,
+    verdict: 'PASS',
+  };
+  const jsonA = formatReportJson(reportA);
+  const jsonB = formatReportJson(reportB);
+  assert.equal(jsonA, jsonB);
+  assert.deepEqual(JSON.parse(jsonA), reportA);
+  assert.ok(jsonA.indexOf('"arr"') < jsonA.indexOf('"nested"'));
+  assert.ok(jsonA.indexOf('"nested"') < jsonA.indexOf('"score"'));
+});
+
+test('formatReportMarkdown and formatReportText produce deterministic output with schema audit metrics', async () => {
+  const mock = await createMockMcpServer('healthy');
+  try {
+    const report = await benchmarkMcpServer({
+      url: mock.url,
+      token: mock.token,
+      coldRuns: 1,
+      warmRuns: 2,
+      callRuns: 2,
+    });
+    const text1 = formatReportText(report);
+    const text2 = formatReportText(report);
+    assert.equal(text1, text2);
+    assert.match(text1, /schema chars/);
+    assert.match(text1, /2 missing destructiveHint/);
+
+    const md1 = formatReportMarkdown(report);
+    const md2 = formatReportMarkdown(report);
+    assert.equal(md1, md2);
+    assert.match(md1, /schema chars/);
+    assert.match(md1, /2 missing destructiveHint/);
+  } finally {
+    await mock.close();
+  }
+});
+
+test('CLI --max-schema-tokens passes within budget and fails (exit 1) when exceeded without altering SLA score', () => {
+  const pass = runCli(['--mock', 'healthy', '--cold-runs', '1', '--warm-runs', '2', '--call-runs', '2', '--max-schema-tokens', '500', '--format', 'json']);
+  assert.equal(pass.status, 0, pass.stderr);
+  const passJson = JSON.parse(pass.stdout);
+
+  const fail = runCli(['--mock', 'healthy', '--cold-runs', '1', '--warm-runs', '2', '--call-runs', '2', '--max-schema-tokens', '100', '--format', 'json']);
+  assert.equal(fail.status, 1, fail.stderr);
+  const failJson = JSON.parse(fail.stdout);
+
+  assert.equal(failJson.verdict, 'FAIL');
+  assert.ok(failJson.gateFailures.some((f) => f.includes('--max-schema-tokens 100')));
+  // Opt-in gate does not lower the 0-100 SLA score itself.
+  assert.equal(failJson.score, passJson.score);
+});
+
+test('CLI --max-schema-tokens rejects invalid values with exit 2 and --help documents the flag', () => {
+  const help = runCli(['--help']);
+  assert.equal(help.status, 0);
+  assert.match(help.stdout, /--max-schema-tokens/);
+
+  assert.equal(runCli(['--mock', 'healthy', '--max-schema-tokens', '-1']).status, 2);
+  assert.equal(runCli(['--mock', 'healthy', '--max-schema-tokens', 'abc']).status, 2);
+  assert.equal(runCli(['--mock', 'healthy', '--max-schema-tokens', '12.5']).status, 2);
+});
+

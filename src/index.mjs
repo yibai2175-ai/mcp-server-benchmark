@@ -36,15 +36,21 @@ function round2(value) {
 }
 
 /**
- * Nearest-rank percentile on a pre-sorted ascending array of numbers.
+ * Nearest-rank percentile on an array of numbers (sorts a shallow copy defensively).
+ * Handles n=0, n=1, n=2, unsorted inputs, and ignores non-finite values without mutating input.
  */
-export function computePercentile(sortedValues, percentile) {
-  if (!Array.isArray(sortedValues) || sortedValues.length === 0) return 0;
-  const p = Math.min(100, Math.max(0, Number(percentile) || 0));
-  if (p === 0) return round2(sortedValues[0]);
-  const index = Math.ceil((p / 100) * sortedValues.length) - 1;
-  const clamped = Math.min(sortedValues.length - 1, Math.max(0, index));
-  return round2(sortedValues[clamped]);
+export function computePercentile(values, percentile) {
+  if (!Array.isArray(values) || values.length === 0) return 0;
+  const sorted = values
+    .filter((v) => typeof v === 'number' && Number.isFinite(v))
+    .sort((a, b) => a - b);
+  if (sorted.length === 0) return 0;
+  const rawP = Number(percentile);
+  const p = Math.min(100, Math.max(0, Number.isFinite(rawP) ? rawP : 0));
+  if (sorted.length === 1 || p === 0) return round2(sorted[0]);
+  const index = Math.ceil((p / 100) * sorted.length) - 1;
+  const clamped = Math.min(sorted.length - 1, Math.max(0, index));
+  return round2(sorted[clamped]);
 }
 
 /**
@@ -196,6 +202,77 @@ export function selectReadOnlyTool(tools) {
   if (explicitReadOnly) return explicitReadOnly.name;
 
   return null;
+}
+
+/**
+ * Audit tools/list schemas for total character count, estimated token budget,
+ * and safety annotation coverage (missing annotations.destructiveHint / readOnlyHint).
+ * Deterministic and additive: does not alter 0-100 SLA score weights.
+ */
+export function auditToolsSchema(tools) {
+  if (!Array.isArray(tools) || tools.length === 0) {
+    return {
+      toolCount: 0,
+      totalSchemaChars: 0,
+      estimatedTokens: 0,
+      missingDestructiveHintCount: 0,
+      missingDestructiveHintTools: [],
+      missingReadOnlyHintCount: 0,
+      missingAnnotationsCount: 0,
+      invalidToolEntries: 0,
+    };
+  }
+
+  let totalSchemaChars = 0;
+  let missingDestructiveHintCount = 0;
+  const missingDestructiveHintTools = [];
+  let missingReadOnlyHintCount = 0;
+  let missingAnnotationsCount = 0;
+  let invalidToolEntries = 0;
+  const validTools = [];
+
+  for (const tool of tools) {
+    if (!tool || typeof tool !== 'object' || Array.isArray(tool)) {
+      invalidToolEntries += 1;
+      continue;
+    }
+    validTools.push(tool);
+    totalSchemaChars += JSON.stringify(tool).length;
+    const name = typeof tool.name === 'string' && tool.name.trim() ? tool.name.trim() : 'unnamed';
+    const ann =
+      tool.annotations && typeof tool.annotations === 'object' && !Array.isArray(tool.annotations)
+        ? tool.annotations
+        : null;
+
+    if (!ann) {
+      missingAnnotationsCount += 1;
+      missingDestructiveHintCount += 1;
+      missingDestructiveHintTools.push(name);
+      missingReadOnlyHintCount += 1;
+      continue;
+    }
+
+    if (typeof ann.destructiveHint !== 'boolean') {
+      missingDestructiveHintCount += 1;
+      missingDestructiveHintTools.push(name);
+    }
+    if (typeof ann.readOnlyHint !== 'boolean') {
+      missingReadOnlyHintCount += 1;
+    }
+  }
+
+  const estimatedTokens = validTools.length > 0 ? estimateTokens(JSON.stringify(validTools)) : 0;
+
+  return {
+    toolCount: tools.length,
+    totalSchemaChars,
+    estimatedTokens,
+    missingDestructiveHintCount,
+    missingDestructiveHintTools: [...missingDestructiveHintTools].sort((a, b) => a.localeCompare(b)),
+    missingReadOnlyHintCount,
+    missingAnnotationsCount,
+    invalidToolEntries,
+  };
 }
 
 function getHeader(headers, name) {
@@ -1238,14 +1315,21 @@ export function evaluateBuriedNormativeConstraint(tools) {
   };
 }
 
+function parseOptionalThreshold(value) {
+  if (value === undefined || value === null || value === '') return null;
+  const num = Number(value);
+  return Number.isFinite(num) ? num : null;
+}
+
 /**
  * Evaluate SLA gates against a benchmark report and determine verdict + exit code.
  */
 export function evaluateGates(report, options = {}) {
   const minScore = Number(options.minScore ?? DEFAULTS.minScore);
-  const maxP95Ms = options.maxP95Ms !== undefined && options.maxP95Ms !== null ? Number(options.maxP95Ms) : null;
-  const maxTokensGate = options.maxTokensGate !== undefined && options.maxTokensGate !== null ? Number(options.maxTokensGate) : null;
-  const minRps = options.minRps !== undefined && options.minRps !== null ? Number(options.minRps) : null;
+  const maxP95Ms = parseOptionalThreshold(options.maxP95Ms);
+  const maxTokensGate = parseOptionalThreshold(options.maxTokensGate);
+  const maxSchemaTokens = parseOptionalThreshold(options.maxSchemaTokens);
+  const minRps = parseOptionalThreshold(options.minRps);
   const requireCors = Boolean(options.requireCors);
   const requireRfc9728 = Boolean(options.requireRfc9728);
   const strict = Boolean(options.strict);
@@ -1264,6 +1348,16 @@ export function evaluateGates(report, options = {}) {
   if (maxTokensGate !== null && report.toolsList?.evaluated) {
     if (report.toolsList.schemaTokens > maxTokensGate) {
       gateFailures.push(`tools/list tokens (~${report.toolsList.schemaTokens}) exceeds --max-tokens ${maxTokensGate}.`);
+    }
+  }
+  if (maxSchemaTokens !== null && report.toolsList?.evaluated) {
+    const schemaTokens = Number.isFinite(report.toolsList.estimatedTokens)
+      ? report.toolsList.estimatedTokens
+      : report.toolsList.schemaTokens;
+    if (schemaTokens > maxSchemaTokens) {
+      gateFailures.push(
+        `tools/list schema tokens (~${schemaTokens}) exceeds --max-schema-tokens ${maxSchemaTokens}.`
+      );
     }
   }
   if (minRps !== null && report.toolsCall?.evaluated) {
@@ -1683,6 +1777,10 @@ export async function benchmarkMcpServer(options = {}) {
       avgBytesPerTool: 0,
       tokensPerTool: 0,
       largestTools: [],
+      totalSchemaChars: 0,
+      estimatedTokens: 0,
+      missingDestructiveHintCount: 0,
+      schemaAudit: auditToolsSchema([]),
     };
     let discoveredTools = [];
 
@@ -1711,16 +1809,17 @@ export async function benchmarkMcpServer(options = {}) {
         const schemaBytes = Buffer.byteLength(schemaJson, 'utf8');
         const schemaTokens = estimateTokens(schemaJson);
         const rawTokens = estimateTokens(res.rawText);
+        const schemaAudit = auditToolsSchema(discoveredTools);
         const sizedTools = discoveredTools
           .map((t) => {
             const serialized = JSON.stringify(t);
             return {
-              name: t.name || 'unnamed',
+              name: t?.name || 'unnamed',
               bytes: Buffer.byteLength(serialized, 'utf8'),
               tokens: estimateTokens(serialized),
             };
           })
-          .sort((a, b) => b.bytes - a.bytes)
+          .sort((a, b) => b.bytes - a.bytes || a.name.localeCompare(b.name))
           .slice(0, 3);
 
         toolsList = {
@@ -1736,6 +1835,10 @@ export async function benchmarkMcpServer(options = {}) {
           avgBytesPerTool: discoveredTools.length > 0 ? Math.round(schemaBytes / discoveredTools.length) : 0,
           tokensPerTool: discoveredTools.length > 0 ? Math.round(schemaTokens / discoveredTools.length) : 0,
           largestTools: sizedTools,
+          totalSchemaChars: schemaAudit.totalSchemaChars,
+          estimatedTokens: schemaAudit.estimatedTokens,
+          missingDestructiveHintCount: schemaAudit.missingDestructiveHintCount,
+          schemaAudit,
         };
       } else {
         toolsList.status = res.status;
@@ -2100,6 +2203,7 @@ export async function benchmarkMcpServer(options = {}) {
       minScore: options.minScore ?? DEFAULTS.minScore,
       maxP95Ms: options.maxP95Ms,
       maxTokensGate: options.maxTokensGate,
+      maxSchemaTokens: options.maxSchemaTokens,
       minRps: options.minRps,
       requireCors: options.requireCors,
       requireRfc9728: options.requireRfc9728,
@@ -2133,7 +2237,15 @@ export function formatReportText(report) {
     '',
     'tools/list Payload:',
     report.toolsList.evaluated
-      ? `  ${report.toolsList.toolCount} tools | ${report.toolsList.rawBytes} B raw | ${report.toolsList.schemaBytes} B schema | ~${report.toolsList.schemaTokens} tokens (${report.toolsList.latencyMs}ms)`
+      ? `  ${report.toolsList.toolCount} tools | ${report.toolsList.rawBytes} B raw | ${report.toolsList.schemaBytes} B schema | ~${report.toolsList.schemaTokens} tokens (${report.toolsList.latencyMs}ms)${
+          report.toolsList.totalSchemaChars !== undefined
+            ? ` | ${report.toolsList.totalSchemaChars} schema chars`
+            : ''
+        }${
+          report.toolsList.missingDestructiveHintCount !== undefined
+            ? ` | ${report.toolsList.missingDestructiveHintCount} missing destructiveHint`
+            : ''
+        }`
       : `  ${report.toolsList.reason}`,
     '',
     'tools/call Throughput:',
@@ -2180,11 +2292,28 @@ export function formatReportText(report) {
   return lines.join('\n');
 }
 
+function sortKeysDeep(value) {
+  if (Array.isArray(value)) {
+    return value.map(sortKeysDeep);
+  }
+  if (value && typeof value === 'object') {
+    const proto = Object.getPrototypeOf(value);
+    if (proto === Object.prototype || proto === null) {
+      const out = {};
+      for (const key of Object.keys(value).sort()) {
+        out[key] = sortKeysDeep(value[key]);
+      }
+      return out;
+    }
+  }
+  return value;
+}
+
 /**
- * Format benchmark report as pretty JSON.
+ * Format benchmark report as deterministic pretty JSON (deep-sorted object keys).
  */
 export function formatReportJson(report) {
-  return JSON.stringify(report, null, 2);
+  return JSON.stringify(sortKeysDeep(report), null, 2);
 }
 
 function formatErrorRate(failed, total) {
@@ -2231,7 +2360,7 @@ export function formatReportMarkdown(report) {
     '',
     '| Check | Status | Detail |',
     '| :--- | :---: | :--- |',
-    `| \`tools/list\` Payload | ${report.toolsList.evaluated ? `${report.toolsList.toolCount} tools` : 'skipped'} | ${report.toolsList.evaluated ? `${report.toolsList.rawBytes} B raw, ~${report.toolsList.schemaTokens} tokens` : report.toolsList.reason} |`,
+    `| \`tools/list\` Payload | ${report.toolsList.evaluated ? `${report.toolsList.toolCount} tools` : 'skipped'} | ${report.toolsList.evaluated ? `${report.toolsList.rawBytes} B raw, ~${report.toolsList.schemaTokens} tokens${report.toolsList.totalSchemaChars !== undefined ? `, ${report.toolsList.totalSchemaChars} schema chars` : ''}${report.toolsList.missingDestructiveHintCount !== undefined ? `, ${report.toolsList.missingDestructiveHintCount} missing destructiveHint` : ''}` : report.toolsList.reason} |`,
     `| RFC 9728 \`401\` Challenge | \`${report.rfc9728.mode}\` | ${report.rfc9728.totalAuthChallengeOverheadMs}ms total overhead |`,
     `| CORS Preflight | ${report.cors.passed ? 'PASS' : 'FAIL'} | HTTP ${report.cors.corsStatus}, ${report.cors.preflightLatencyMs}ms |`,
     '',
@@ -2285,7 +2414,27 @@ export async function runSelfTest() {
 
   // Pure unit checks
   record('percentile-basic', computePercentile([10, 20, 30, 40, 50], 95) === 50);
+  record(
+    'percentile-edge-unsorted',
+    computePercentile([], 95) === 0 &&
+      computePercentile([42], 50) === 42 &&
+      computePercentile([90, 10], 50) === 10 &&
+      computePercentile([90, 10], 95) === 90 &&
+      computePercentile([50, 10, 40, 20, 30], 50) === 30
+  );
   record('token-estimate-positive', estimateTokens('{"name":"ping"}') >= 4);
+  const sampleAudit = auditToolsSchema([
+    { name: 'a', annotations: { readOnlyHint: true } },
+    { name: 'b', annotations: { readOnlyHint: false, destructiveHint: false } },
+  ]);
+  record(
+    'schema-audit-destructive-hint',
+    sampleAudit.toolCount === 2 &&
+      sampleAudit.totalSchemaChars > 0 &&
+      sampleAudit.estimatedTokens > 0 &&
+      sampleAudit.missingDestructiveHintCount === 1 &&
+      sampleAudit.missingDestructiveHintTools[0] === 'a'
+  );
   record(
     'sse-parse',
     parseSseJsonRpc('event: message\ndata: {"jsonrpc":"2.0","id":1,"result":{"ok":true}}\n\n', 'text/event-stream')

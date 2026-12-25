@@ -45,6 +45,7 @@ Options:
   --min-score <0-100>       Minimum passing SLA score (default: ${DEFAULTS.minScore})
   --max-p95-ms <ms>         Fail if warm initialize p95 exceeds this value
   --max-tokens <n>          Token budget for scoring and gate check (default: ${DEFAULTS.maxTokens})
+  --max-schema-tokens <n>   Fail if tools/list estimated schema tokens exceed this value (opt-in CI gate)
   --max-bytes <n>           tools/list byte budget for scoring (default: ${DEFAULTS.maxBytes})
   --target-rps <n>          Throughput target for SLA scoring (default: ${DEFAULTS.targetRps})
   --min-rps <n>             Fail if tools/call throughput is below this value
@@ -92,6 +93,7 @@ function parseArgs(argv) {
     version: false,
     headers: {},
     maxTokensGate: null,
+    maxSchemaTokens: null,
   };
 
   for (let i = 0; i < argv.length; i += 1) {
@@ -250,6 +252,9 @@ function parseArgs(argv) {
         opts.maxTokensGate = val;
         break;
       }
+      case '--max-schema-tokens':
+        opts.maxSchemaTokens = parsePositiveInt(key, takeValue(), 0);
+        break;
       case '--max-bytes':
         opts.maxBytes = parsePositiveInt(key, takeValue(), 1);
         break;
